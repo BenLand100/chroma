@@ -76,6 +76,8 @@ struct Geometry
     uint4 *extra_nodes;
     Material **materials;
     Surface **surfaces;
+    float4 *sah_nodes;
+    unsigned int *tri_order;
     float3 world_origin;
     float world_scale;
     int nprimary_nodes;

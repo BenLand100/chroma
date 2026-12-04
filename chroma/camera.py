@@ -104,7 +104,10 @@ class Camera(multiprocessing.Process):
         self.size = size
         self.background = background
 
-        self.bvh_layer_count = len(self.geometry.bvh.layer_offsets)
+        self.bvh_layer_count = (
+            0 if getattr(self.geometry.bvh, 'is_sah', False)
+            else len(self.geometry.bvh.layer_offsets)
+        )
         self.currentlayer = None
         self.bvh_layers = {}
 
@@ -124,8 +127,8 @@ class Camera(multiprocessing.Process):
         self.context = gpu.create_cuda_context(self.device_id)
 
         self.gpu_geometry = gpu.GPUGeometry(self.geometry)
-        self.gpu_funcs = gpu.GPUFuncs(gpu.get_cu_module('mesh.h'))
-        self.hybrid_funcs = gpu.GPUFuncs(gpu.get_cu_module('hybrid_render.cu'))
+        self.gpu_funcs = gpu.GPUFuncs(gpu.get_cu_module('mesh.h', options=self.gpu_geometry.cuda_options))
+        self.hybrid_funcs = gpu.GPUFuncs(gpu.get_cu_module('hybrid_render.cu', options=self.gpu_geometry.cuda_options))
 
         self.gpu_geometries = [self.gpu_geometry]
 

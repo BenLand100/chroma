@@ -146,10 +146,11 @@ intersect_box(const float3 &origin, const float3 &neg_origin_inv_dir, const floa
 	  return false;
 	}
 
-	if (tmin > tmax)
+	float widen = 1e-6f * fmaxf(1.0f, fmaxf(fabsf(tmin), fabsf(tmax)));
+	if (tmin > tmax + widen)
 		return false;
 
-	distance_to_box = fmaxf(0.0f, tmin);
+	distance_to_box = fmaxf(0.0f, tmin - widen);
 
 	return true;
 }

@@ -294,8 +294,12 @@ class GPUGeometry(object):
         self.vertices[:] = to_float3(geometry.mesh.vertices)
         self.triangles[:] = to_uint3(geometry.mesh.triangles)
         
-        self.world_origin = ga.vec.make_float3(*geometry.bvh.world_coords.world_origin)
-        self.world_scale = np.float32(geometry.bvh.world_coords.world_scale)
+        self.use_sah_bvh = bool(getattr(geometry.bvh, 'is_sah', False))
+        self.cuda_options = (
+            cuda_options + ('-DCHROMA_SAH_BVH',)
+            if self.use_sah_bvh
+            else cuda_options
+        )
 
         if len(geometry.unique_materials) > 256:
             raise ValueError('Chroma supports at most 256 unique materials (got %d).' % len(geometry.unique_materials))
@@ -311,28 +315,52 @@ class GPUGeometry(object):
         self.colors = ga.to_gpu(colors)
         self.solid_id_map = ga.to_gpu(geometry.solid_id.astype(np.uint32))
 
-        # Limit memory usage by splitting BVH into on and off-GPU parts
-        gpu_free, gpu_total = cuda.mem_get_info()
-        node_array_usage = geometry.bvh.nodes.nbytes
+        if self.use_sah_bvh:
+            self.world_origin = ga.vec.make_float3(0.0, 0.0, 0.0)
+            self.world_scale = np.float32(0.0)
+            self.nodes = None
+            self.extra_nodes = None
+            nodes_f4 = np.ascontiguousarray(geometry.bvh.nodes, dtype=np.float32).view(ga.vec.float4).reshape(-1)
+            self.sah_nodes = ga.to_gpu(nodes_f4)
+            self.tri_order = ga.to_gpu(np.ascontiguousarray(geometry.bvh.tri_order, dtype=np.uint32))
+            primary_nodes_ptr = np.uint64(0)
+            extra_nodes_ptr = np.uint64(0)
+            nprimary_nodes = np.int32(0)
+            sah_nodes_ptr = self.sah_nodes
+            tri_order_ptr = self.tri_order
+        else:
+            self.world_origin = ga.vec.make_float3(*geometry.bvh.world_coords.world_origin)
+            self.world_scale = np.float32(geometry.bvh.world_coords.world_scale)
+            self.sah_nodes = None
+            self.tri_order = None
 
-        # Figure out how many elements we can fit on the GPU,
-        # but no fewer than 100 elements, and no more than the number of actual nodes
-        n_nodes = len(geometry.bvh.nodes)
-        split_index = min(
-            max(int((gpu_free - min_free_gpu_mem) / geometry.bvh.nodes.itemsize),100),
-            n_nodes
+            # Limit memory usage by splitting BVH into on and off-GPU parts
+            gpu_free, gpu_total = cuda.mem_get_info()
+
+            # Figure out how many elements we can fit on the GPU,
+            # but no fewer than 100 elements, and no more than the number of actual nodes
+            n_nodes = len(geometry.bvh.nodes)
+            split_index = min(
+                max(int((gpu_free - min_free_gpu_mem) / geometry.bvh.nodes.itemsize), 100),
+                n_nodes,
             )
-        
-        self.nodes = ga.to_gpu(geometry.bvh.nodes[:split_index])
-        n_extra = max(1, (n_nodes - split_index)) # forbid zero size
-        self.extra_nodes = mapped_empty(shape=n_extra,
-                                        dtype=geometry.bvh.nodes.dtype,
-                                        write_combined=True)
-        if split_index < n_nodes:
-            logger.info('Splitting BVH between GPU and CPU memory at node %d' % split_index)
-            self.extra_nodes[:] = geometry.bvh.nodes[split_index:]
 
-        # See if there is enough memory to put the and/ortriangles back on the GPU
+            self.nodes = ga.to_gpu(geometry.bvh.nodes[:split_index])
+            n_extra = max(1, (n_nodes - split_index))  # forbid zero size
+            self.extra_nodes = mapped_empty(shape=n_extra,
+                                            dtype=geometry.bvh.nodes.dtype,
+                                            write_combined=True)
+            if split_index < n_nodes:
+                logger.info('Splitting BVH between GPU and CPU memory at node %d' % split_index)
+                self.extra_nodes[:] = geometry.bvh.nodes[split_index:]
+
+            primary_nodes_ptr = self.nodes
+            extra_nodes_ptr = Mapped(self.extra_nodes)
+            nprimary_nodes = np.int32(len(self.nodes))
+            sah_nodes_ptr = np.uint64(0)
+            tri_order_ptr = np.uint64(0)
+
+        # See if there is enough memory to put the triangles/vertices on the GPU
         gpu_free, gpu_total = cuda.mem_get_info()
         if self.triangles.nbytes < (gpu_free - min_free_gpu_mem):
             self.triangles = ga.to_gpu(self.triangles)
@@ -347,13 +375,16 @@ class GPUGeometry(object):
                                        [Mapped(self.vertices), 
                                         Mapped(self.triangles),
                                         self.material_codes,
-                                        self.colors, self.nodes,
-                                        Mapped(self.extra_nodes),
+                                        self.colors,
+                                        primary_nodes_ptr,
+                                        extra_nodes_ptr,
                                         self.material_pointer_array,
                                         self.surface_pointer_array,
+                                        sah_nodes_ptr,
+                                        tri_order_ptr,
                                         self.world_origin,
                                         self.world_scale,
-                                        np.int32(len(self.nodes))])
+                                        nprimary_nodes])
 
         self.geometry = geometry
 
@@ -365,10 +396,14 @@ class GPUGeometry(object):
         '''Returns a formatted string displaying the memory usage.'''
         s = 'device usage:\n'
         s += '-'*10 + '\n'
-        #s += format_array('vertices', self.vertices) + '\n'
-        #s += format_array('triangles', self.triangles) + '\n'
-        s += format_array('nodes', self.nodes) + '\n'
-        s += '%-15s %6s %6s' % ('total', '', format_size(self.nodes.nbytes)) + '\n'
+        if self.use_sah_bvh:
+            s += format_array('sah_nodes', self.sah_nodes) + '\n'
+            s += format_array('tri_order', self.tri_order) + '\n'
+            total_bvh_bytes = self.sah_nodes.nbytes + self.tri_order.nbytes
+        else:
+            s += format_array('nodes', self.nodes) + '\n'
+            total_bvh_bytes = self.nodes.nbytes
+        s += '%-15s %6s %6s' % ('total', '', format_size(total_bvh_bytes)) + '\n'
         s += '-'*10 + '\n'
         free, total = cuda.mem_get_info()
         s += '%-15s %6s %6s' % ('device total', '', format_size(total)) + '\n'
@@ -388,7 +423,7 @@ class GPUGeometry(object):
         solid_hit_gpu = ga.to_gpu(np.array(solid_hit, dtype=bool))
         solid_colors_gpu = ga.to_gpu(np.array(colors, dtype=np.uint32))
 
-        module = get_cu_module('mesh.h', options=cuda_options)
+        module = get_cu_module('mesh.h', options=self.cuda_options)
         color_solids = module.get_function('color_solids')
 
         for first_triangle, triangles_this_round, blocks in \

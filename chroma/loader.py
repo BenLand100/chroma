@@ -4,7 +4,7 @@ import time
 
 from chroma.log import logger
 from chroma.cache import Cache
-from chroma.bvh import make_simple_bvh, make_recursive_grid_bvh
+from chroma.bvh import make_simple_bvh, make_recursive_grid_bvh, make_sah_bvh
 from chroma.geometry import Geometry, Solid, Mesh, vacuum
 from chroma.detector import Detector
 from chroma.stl import mesh_from_stl
@@ -13,7 +13,8 @@ from chroma.gpu import create_cuda_context
 def load_geometry_from_string(geometry_str, 
                               auto_build_bvh=True, read_bvh_cache=True,
                               update_bvh_cache=True, cache_dir=None,
-                              cuda_device=None):
+                              cuda_device=None, bvh_method='sah',
+                              leaf_size=4):
     '''Create or load a geometry and optionally load/build a BVH for it.
 
     This is a convenience interface to the geometry and BVH construction code,
@@ -108,7 +109,9 @@ def load_geometry_from_string(geometry_str,
                                             read_bvh_cache=read_bvh_cache,
                                             update_bvh_cache=update_bvh_cache,
                                             cache_dir=cache_dir,
-                                            cuda_device=cuda_device)
+                                            cuda_device=cuda_device,
+                                            bvh_method=bvh_method,
+                                            leaf_size=leaf_size)
         return geometry # RETURN EARLY HERE!  ALREADY GOT BVH
 
     else:
@@ -124,14 +127,17 @@ def load_geometry_from_string(geometry_str,
                             read_bvh_cache=read_bvh_cache,
                             update_bvh_cache=update_bvh_cache,
                             cache_dir=cache_dir,
-                            cuda_device=cuda_device)
+                            cuda_device=cuda_device,
+                            bvh_method=bvh_method,
+                            leaf_size=leaf_size)
 
     return geometry
 
 def load_bvh(geometry,  bvh_name="default", 
              auto_build_bvh=True, read_bvh_cache=False,
              update_bvh_cache=True, cache_dir=None,
-             cuda_device=None):
+             cuda_device=None, bvh_method='sah',
+             leaf_size=4):
     if cache_dir is None:
         cache = Cache()
     else:
@@ -143,15 +149,27 @@ def load_bvh(geometry,  bvh_name="default",
         logger.info('Loading BVH "%s" for geometry from cache.' % bvh_name)
         bvh = cache.load_bvh(mesh_hash, bvh_name)
     elif auto_build_bvh:
-        logger.info('Building new BVH using recursive grid algorithm.')
-
         start = time.time()
 
-        context = create_cuda_context(cuda_device)
-        try:
-            bvh = make_recursive_grid_bvh(geometry.mesh, target_degree=3)
-        finally:
-            context.pop()
+        if bvh_method == 'sah':
+            logger.info('Building new BVH using binned SAH binary algorithm.')
+            bvh = make_sah_bvh(geometry.mesh, leaf_size=leaf_size)
+        elif bvh_method == 'grid':
+            logger.info('Building new BVH using legacy recursive grid algorithm.')
+            context = create_cuda_context(cuda_device)
+            try:
+                bvh = make_recursive_grid_bvh(geometry.mesh, target_degree=3)
+            finally:
+                context.pop()
+        elif bvh_method == 'simple':
+            logger.info('Building new BVH using legacy simple algorithm.')
+            context = create_cuda_context(cuda_device)
+            try:
+                bvh = make_simple_bvh(geometry.mesh, degree=3)
+            finally:
+                context.pop()
+        else:
+            raise ValueError("Unknown bvh_method %r (expected 'sah', 'grid', or 'simple')." % (bvh_method,))
 
         logger.info('BVH generated in %1.1f seconds.' % (time.time() - start))
 
@@ -164,7 +182,8 @@ def load_bvh(geometry,  bvh_name="default",
 def create_geometry_from_obj(obj, bvh_name="default", 
                              auto_build_bvh=True, read_bvh_cache=True,
                              update_bvh_cache=True, cache_dir=None,
-                             cuda_device=None):
+                             cuda_device=None, bvh_method='sah',
+                             leaf_size=4):
     if callable(obj):
         obj = obj()
 
@@ -189,6 +208,8 @@ def create_geometry_from_obj(obj, bvh_name="default",
                                 read_bvh_cache=read_bvh_cache,
                                 update_bvh_cache=update_bvh_cache,
                                 cache_dir=cache_dir,
-                                cuda_device=cuda_device)
+                                cuda_device=cuda_device,
+                                bvh_method=bvh_method,
+                                leaf_size=leaf_size)
 
     return geometry

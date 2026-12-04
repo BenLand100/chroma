@@ -18,9 +18,6 @@ class GPURays(object):
         transform_module = get_cu_module('transform.cu', options=cuda_options)
         self.transform_funcs = GPUFuncs(transform_module)
 
-        render_module = get_cu_module('render.cu', options=cuda_options)
-        self.render_funcs = GPUFuncs(render_module)
-
         self.dx = ga.empty(max_alpha_depth*self.pos.size, dtype=np.float32)
         self.color = ga.empty(self.dx.size, dtype=ga.vec.float4)
         self.dxlen = ga.zeros(self.pos.size, dtype=np.uint32)
@@ -56,7 +53,8 @@ class GPURays(object):
         if pixels.size != self.pos.size:
             raise ValueError('`pixels`.size != number of rays')
 
-        self.render_funcs.render(np.int32(self.pos.size), self.pos, self.dir, gpu_geometry.gpudata, np.uint32(alpha_depth), pixels, self.dx, self.dxlen, self.color,np.uint32(bg_color), block=(self.nblocks,1,1), grid=(self.pos.size//self.nblocks+1,1))
+        render_funcs = GPUFuncs(get_cu_module('render.cu', options=gpu_geometry.cuda_options))
+        render_funcs.render(np.int32(self.pos.size), self.pos, self.dir, gpu_geometry.gpudata, np.uint32(alpha_depth), pixels, self.dx, self.dxlen, self.color,np.uint32(bg_color), block=(self.nblocks,1,1), grid=(self.pos.size//self.nblocks+1,1))
 
     def snapshot(self, gpu_geometry, alpha_depth=10):
         "Render `gpu_geometry` and return a numpy array of pixel colors."

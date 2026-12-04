@@ -60,7 +60,7 @@ class GPUPhotons(object):
                 self.weights[:nphotons].set(np.ascontiguousarray(photons.weights, dtype=np.float32))
             self.evidx[:nphotons].set(np.ascontiguousarray(photons.evidx, dtype=np.uint32))
 
-        module = get_cu_module('propagate.cu', options=cuda_options)
+        module = get_cu_module('propagate.cu', options=cuda_options + ('-DCHROMA_SAH_BVH',))
         self.gpu_funcs = GPUFuncs(module)
 
         # Replicate the photons to the rest of the slots if needed
@@ -240,9 +240,10 @@ class GPUPhotons(object):
 
         rng_seed = int(seed) if seed is not None else get_rng_seed(rng_states)
         base_step = self._steps_propagated if step_offset is None else int(step_offset)
+        propagate_funcs = GPUFuncs(get_cu_module('propagate.cu', options=gpu_geometry.cuda_options))
 
         if persistent and not track and nthreads_per_block >= 32 and (nthreads_per_block % 32 == 0):
-            func = self.gpu_funcs.propagate_persistent
+            func = propagate_funcs.propagate_persistent
             dev = cuda.Context.get_device()
             num_sms = dev.get_attribute(cuda.device_attribute.MULTIPROCESSOR_COUNT)
             max_regs_sm = dev.get_attribute(cuda.device_attribute.MAX_REGISTERS_PER_MULTIPROCESSOR)
@@ -314,7 +315,7 @@ class GPUPhotons(object):
 
             for first_photon, photons_this_round, blocks in \
                     chunk_iterator(nphotons, nthreads_per_block, max_blocks):
-                self.gpu_funcs.propagate(
+                propagate_funcs.propagate(
                     np.int32(first_photon), np.int32(photons_this_round),
                     input_queue_gpu[1:], output_queue_gpu,
                     np.uint64(rng_seed), np.uint64(photon_id_offset),
@@ -452,7 +453,7 @@ class GPUPhotonsSlice(GPUPhotons):
         self.weights = weights
         self.evidx = evidx
 
-        module = get_cu_module('propagate.cu', options=cuda_options)
+        module = get_cu_module('propagate.cu', options=cuda_options + ('-DCHROMA_SAH_BVH',))
         self.gpu_funcs = GPUFuncs(module)
 
         self.true_nphotons = len(pos)

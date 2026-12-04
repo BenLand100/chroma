@@ -59,10 +59,59 @@ render(int nthreads, float3 *_origin, float3 *_direction, Geometry *g,
 
     float distance;
 
-    Node root = get_node(g, 0);
-
     float3 neg_origin_inv_dir = -origin / direction;
     float3 inv_dir = 1.0f / direction;
+
+    float *dx = _dx + id*alpha_depth;
+    float4 *color_a = _color + id*alpha_depth;
+
+#ifdef CHROMA_SAH_BVH
+    const float4 *nodes = g->sah_nodes;
+    int stack[SAH_STACK_SIZE];
+    int sp = 0;
+    stack[sp++] = 0;
+
+    while (sp > 0) {
+	int node_idx = stack[--sp];
+	size_t off = 2 * (size_t)node_idx;
+	float4 a = __ldg(&nodes[off]);
+	float4 b = __ldg(&nodes[off + 1]);
+	float distance_to_box;
+	if (intersect_box(origin, neg_origin_inv_dir, inv_dir,
+			  make_float3(a.x, a.y, a.z),
+			  make_float3(a.w, b.x, b.y),
+			  distance_to_box)) {
+	    int first = __float_as_int(b.z);
+	    int count = __float_as_int(b.w);
+	    if (count > 0) {
+		for (int k = 0; k < count; k++) {
+		    unsigned int tri_id = __ldg(&g->tri_order[first + k]);
+		    Triangle t = get_triangle(g, tri_id);
+		    if (intersect_triangle(origin, direction, t, distance)) {
+			if (n < 1) {
+			    dx[0] = distance;
+			    unsigned int rgba = g->colors[tri_id];
+			    color_a[0] = get_color(direction, t, rgba);
+			} else {
+			    unsigned long j = searchsorted(n, dx, distance);
+			    if (j <= alpha_depth-1) {
+				insert(alpha_depth, dx, j, distance);
+				unsigned int rgba = g->colors[tri_id];
+				insert(alpha_depth, color_a, j, get_color(direction, t, rgba));
+			    }
+			}
+			if (n < alpha_depth)
+			    n++;
+		    }
+		}
+	    } else if (sp + 2 <= SAH_STACK_SIZE) {
+		stack[sp++] = first + 1;
+		stack[sp++] = first;
+	    }
+	}
+    }
+#else
+    Node root = get_node(g, 0);
 
     if (n < 1 && !intersect_node(origin, neg_origin_inv_dir, inv_dir, g, root)) {
 	pixels[id] = bg_color;
@@ -73,9 +122,6 @@ render(int nthreads, float3 *_origin, float3 *_direction, Geometry *g,
     stack[0] = make_uint2(root.child, root.nchild);
 
     int curr = 0;
-
-    float *dx = _dx + id*alpha_depth;
-    float4 *color_a = _color + id*alpha_depth;
 
     while (curr >= 0) {
 	uint2 entry = stack[curr--];
@@ -127,6 +173,7 @@ render(int nthreads, float3 *_origin, float3 *_direction, Geometry *g,
 	} // loop over children, starting with first_child
 	
     } // while nodes on stack
+#endif
     
 
     if (n < 1) {

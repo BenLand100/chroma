@@ -29,7 +29,7 @@ def intersect(gpu_geometry, number=100, nphotons=500000, nthreads_per_block=64,
     "Returns the average number of ray intersections per second."
     distances_gpu = ga.empty(nphotons, dtype=np.float32)
 
-    module = gpu.get_cu_module('mesh.h', options=('--use_fast_math',))
+    module = gpu.get_cu_module('mesh.h', options=gpu_geometry.cuda_options)
     gpu_funcs = gpu.GPUFuncs(module)
 
     run_times = []
