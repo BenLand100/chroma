@@ -101,14 +101,16 @@ def offset(points, x):
     
     offset_points = []
     for i in range(1,len(points)-1):
-        v1 = np.cross(points[i]-points[i-1], (0,0,1))[:2]
+        d1 = points[i]-points[i-1]
+        v1 = np.array([d1[1], -d1[0]], dtype=float)
         v1 /= np.linalg.norm(v1)
         v1 *= x
 
         a = points[i-1] + v1
         b = points[i] + v1
 
-        v2 = np.cross(points[i+1]-points[i], (0,0,1))[:2]
+        d2 = points[i+1]-points[i]
+        v2 = np.array([d2[1], -d2[0]], dtype=float)
         v2 /= np.linalg.norm(v2)
         v2 *= x
 
@@ -121,7 +123,7 @@ def offset(points, x):
 
         try:
             j = np.linalg.solve(m, c-a)[0]
-        except np.linalg.linalg.LinAlgError as e:
+        except np.linalg.LinAlgError as e:
             offset_points.append(b)
             continue
 

@@ -330,7 +330,10 @@ propagate_at_boundary(Photon &p, State &s, curandState &rng)
     float reflection_coefficient;
     if (curand_uniform(&rng) < normal_probability) {
         // photon polarization normal to plane of incidence
-        reflection_coefficient = -sinf(incident_angle-refracted_angle)/sinf(incident_angle+refracted_angle);
+        if (incident_angle < 1e-6f)
+            reflection_coefficient = (s.refractive_index1 - s.refractive_index2) / (s.refractive_index1 + s.refractive_index2);
+        else
+            reflection_coefficient = -sinf(incident_angle-refracted_angle)/sinf(incident_angle+refracted_angle);
 
         if ((curand_uniform(&rng) < reflection_coefficient*reflection_coefficient) || isnan(refracted_angle)) {
             p.direction = rotate(s.surface_normal, incident_angle, incident_plane_normal);
@@ -345,7 +348,10 @@ propagate_at_boundary(Photon &p, State &s, curandState &rng)
     }
     else {
         // photon polarization parallel to plane of incidence
-        reflection_coefficient = tanf(incident_angle-refracted_angle)/tanf(incident_angle+refracted_angle);
+        if (incident_angle < 1e-6f)
+            reflection_coefficient = (s.refractive_index2 - s.refractive_index1) / (s.refractive_index1 + s.refractive_index2);
+        else
+            reflection_coefficient = tanf(incident_angle-refracted_angle)/tanf(incident_angle+refracted_angle);
 
         if ((curand_uniform(&rng) < reflection_coefficient*reflection_coefficient) || isnan(refracted_angle)) {
             p.direction = rotate(s.surface_normal, incident_angle, incident_plane_normal);

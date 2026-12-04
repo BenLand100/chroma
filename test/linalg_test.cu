@@ -113,7 +113,7 @@ __global__ void cross(float3 *a, float3 *b, float3 *dest)
 	dest[idx] = cross(a[idx],b[idx]);
 }
 
-__global__ void norm(float3 *a, float *dest)
+__global__ void float3norm(float3 *a, float *dest)
 {
 	int idx = blockIdx.x*blockDim.x + threadIdx.x;
 	dest[idx] = norm(a[idx]);

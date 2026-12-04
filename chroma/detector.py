@@ -84,7 +84,7 @@ class Detector(Geometry):
         self.channel_index_to_solid_id.append(solid_id)
         self.channel_index_to_channel_type.append(channel_type)
         
-        self.channel_index_to_position.append(displacement)
+        self.channel_index_to_position.append(np.zeros(3) if displacement is None else displacement)
         
         return { 'solid_id' : solid_id, 
                  'channel_index' : channel_index,
@@ -102,7 +102,7 @@ class Detector(Geometry):
                normalized for bin width if variable binning is present.
         '''
         cdf_x = np.copy(bin_edges)
-        cdf_y = np.array([0.0]+bin_contents.cumsum())
+        cdf_y = np.concatenate(([0.0], bin_contents.cumsum()))
         cdf_y /= cdf_y[-1] # normalize
         return (cdf_x, cdf_y)
 
@@ -136,6 +136,6 @@ class Detector(Geometry):
         self.solid_id_to_channel_index = np.asarray(self.solid_id_to_channel_index, dtype=np.int32)
         self.channel_index_to_solid_id = np.asarray(self.channel_index_to_solid_id, dtype=np.int32)
         self.channel_index_to_channel_type = np.asarray(self.channel_index_to_channel_type, dtype=np.int32)
-        self.channel_index_to_position = np.asarray(self.channel_index_to_position, dtype=np.int32)
+        self.channel_index_to_position = np.asarray(self.channel_index_to_position, dtype=np.float32)
         Geometry.flatten(self)
         

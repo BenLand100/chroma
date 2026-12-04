@@ -12,7 +12,7 @@ from chroma.make import box
 def random_tempdir(prefix):
     '''Select a random directory name inside the $TMP directory that
     starts with ``prefix`` and ends with a random hex string.'''
-    subdir = prefix + '_' + binascii.b2a_hex(os.urandom(8))
+    subdir = prefix + '_' + binascii.b2a_hex(os.urandom(8)).decode('ascii')
     return os.path.join(tempfile.gettempdir(), subdir)
 
 def remove_path(path):

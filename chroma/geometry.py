@@ -60,11 +60,11 @@ class Mesh(object):
         "Remove any duplicate vertices in the mesh."
         # view the vertices as a structured array in order to identify unique
         # rows, i.e. unique vertices
-        unique_vertices, inverse = np.unique(self.vertices.view([('', self.vertices.dtype)]*self.vertices.shape[1]), return_inverse=True)
+        unique_vertices, inverse = np.unique(self.vertices.view([('', self.vertices.dtype)]*self.vertices.shape[1]).ravel(), return_inverse=True)
         # turn the structured vertex array back into a normal array
         self.vertices = unique_vertices.view(self.vertices.dtype).reshape((unique_vertices.shape[0], self.vertices.shape[1]))
         # remap the triangles to the unique vertices
-        self.triangles = inverse[self.triangles]
+        self.triangles = inverse.astype(np.int32)[self.triangles]
 
     def remove_null_triangles(self):
         '''Remove any zero-area triangles from a mesh.

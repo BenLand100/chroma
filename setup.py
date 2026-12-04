@@ -29,8 +29,32 @@ def check_output(*popenargs, **kwargs):
         raise subprocess.CalledProcessError(retcode, cmd, output=output)
     return output.decode('utf-8') if type(output) != str else output
 
-geant4_cflags = check_output(['geant4-config','--cflags']).split()
-geant4_libs = check_output(['geant4-config','--libs']).split()
+try:
+    geant4_cflags = check_output(['geant4-config','--cflags']).split()
+    geant4_libs = check_output(['geant4-config','--libs']).split()
+    ext_modules = [
+        Extension('chroma.generator._g4chroma',
+                  ['src/G4chroma.cc','src/GLG4Scint.cc'],
+                  include_dirs=include_dirs,
+                  extra_compile_args=['--std=c++11']+geant4_cflags,
+                  extra_link_args=geant4_libs+clhep_libs,
+                  extra_objects=extra_objects,
+                  libraries=libraries,
+                  ),
+        Extension('chroma.generator.mute',
+                  ['src/mute.cc'],
+                  include_dirs=include_dirs,
+                  extra_compile_args=geant4_cflags,
+                  extra_link_args=geant4_libs+clhep_libs,
+                  extra_objects=extra_objects,
+                  libraries=libraries),
+    ]
+except:
+    print('Building without Geant4')
+    geant4_cflags = []
+    geant4_libs = []
+    ext_modules = []
+
 # For GEANT4.9.4 built without cmake
 try:
     clhep_libs = check_output(['clhep-config','--libs']).split()
@@ -59,27 +83,12 @@ setup(
     scripts = ['bin/chroma-sim', 'bin/chroma-cam',
                'bin/chroma-geo', 'bin/chroma-bvh',
                'bin/chroma-server'],
-    ext_modules = [
-        Extension('chroma.generator._g4chroma',
-                  ['src/G4chroma.cc','src/GLG4Scint.cc'],
-                  include_dirs=include_dirs,
-                  extra_compile_args=['--std=c++11']+geant4_cflags,
-                  extra_link_args=geant4_libs+clhep_libs,
-                  extra_objects=extra_objects,
-                  libraries=libraries,
-                  ),
-        Extension('chroma.generator.mute',
-                  ['src/mute.cc'],
-                  include_dirs=include_dirs,
-                  extra_compile_args=geant4_cflags,
-                  extra_link_args=geant4_libs+clhep_libs,
-                  extra_objects=extra_objects,
-                  libraries=libraries),
-        ],
+
+    ext_modules = ext_modules,
  
     setup_requires = [],
-    install_requires = ['uncertainties','pyzmq', 'pycuda','pytools==2022.1.2',
-                        'numpy>=1.6', 'pygame', 'nose', 'sphinx'],
+    install_requires = ['uncertainties','pyzmq', 'pycuda','pytools',
+                        'numpy>=1.6', 'pygame', 'sphinx'],
     #test_suite = 'nose.collector',
     
 )

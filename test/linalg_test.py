@@ -34,7 +34,7 @@ float3divfloatequal = mod.get_function('float3divfloatequal')
 floatdivfloat3 = mod.get_function('floatdivfloat3')
 dot = mod.get_function('dot')
 cross = mod.get_function('cross')
-norm = mod.get_function('norm')
+norm = mod.get_function('float3norm')
 minusfloat3 = mod.get_function('minusfloat3')
 
 size = {'block': (256,1,1), 'grid': (1,1)}
@@ -177,7 +177,7 @@ def testfloatdivfloat3():
     if not np.allclose(c/a['x'], dest['x']) or \
             not np.allclose(c/a['y'], dest['y']) or \
             not np.allclose(c/a['z'], dest['z']):
-        assert false
+        assert False
 
 def testdot():
     dest = np.empty(a.size, dtype=np.float32)
