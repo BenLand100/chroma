@@ -78,14 +78,23 @@ def _get_init_rng_info():
     module = pycuda.compiler.SourceModule(init_rng_src, no_extern_c=True)
     return state_size, module.get_function('init_rng')
 
+_rng_state_seeds = {}
+
 def get_rng_states(size, seed=1):
     "Return `size` number of CUDA random number generator states."
     state_size, init_rng = _get_init_rng_info()
     rng_states = cuda.mem_alloc(size * state_size)
 
     init_rng(np.int32(size), rng_states, np.uint64(seed), np.uint64(0), block=(64,1,1), grid=(size//64+1,1))
+    _rng_state_seeds[int(rng_states)] = int(seed)
 
     return rng_states
+
+def get_rng_seed(rng_states, default=1):
+    "Return the seed associated with an allocation from `get_rng_states`."
+    if rng_states is None:
+        return int(default)
+    return _rng_state_seeds.get(int(rng_states), int(default))
 
 def to_float3(arr):
     "Returns an pycuda.gpuarray.vec.float3 array from an (N,3) array."

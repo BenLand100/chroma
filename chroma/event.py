@@ -13,6 +13,7 @@ SURFACE_TRANSMIT = 0x1 << 8
 BULK_REEMIT      = 0x1 << 9
 CHERENKOV        = 0x1 << 10
 SCINTILLATION    = 0x1 << 11
+ROULETTE_KILL    = 0x1 << 29
 NAN_ABORT        = 0x1 << 31
 
 class Steps(object):
@@ -70,7 +71,7 @@ class Vertex(object):
     __repr__ = __str__
 
 class Photons(object):
-    def __init__(self, pos=None, dir=None, pol=None, wavelengths=None, t=None, last_hit_triangles=None, flags=None, weights=None, evidx=None, channel=None):
+    def __init__(self, pos=None, dir=None, pol=None, wavelengths=None, t=None, last_hit_triangles=None, flags=None, weights=None, evidx=None, channel=None, index=None):
         '''Create a new list of n photons.
 
             pos: numpy.ndarray(dtype=numpy.float32, shape=(n,3))
@@ -100,8 +101,15 @@ class Photons(object):
                Survival probability for each photon.  Used by 
                photon propagation code when computing likelihood functions.
                
-           evidx: numpy.ndarray(dtype=numpy.uint32, shape=n)
+            evidx: numpy.ndarray(dtype=numpy.uint32, shape=n)
                Index of the event in a GPU batch
+
+            channel: numpy.ndarray(dtype=numpy.uint32, shape=n)
+               Detector channel index for detected hits
+
+            index: numpy.ndarray(dtype=numpy.int32, shape=n)
+               Originating photon index in the event's input ``photons_beg``
+               (-1 if unknown).
         '''
         self.pos = np.empty((0, 3), dtype=np.float32) if pos is None else np.asarray(pos, dtype=np.float32)
         n = len(self.pos)
@@ -140,6 +148,11 @@ class Photons(object):
         else:
             self.channel = np.asarray(channel, dtype=np.uint32)
 
+        if index is None:
+            self.index = np.full(n, -1, dtype=np.int32)
+        else:
+            self.index = np.asarray(index, dtype=np.int32)
+
     @staticmethod
     def join(photon_list, concatenate=True):
         '''Concatenates many photon objects together efficiently'''
@@ -156,8 +169,9 @@ class Photons(object):
             weights = np.concatenate([p.weights for p in photon_list])
             evidx = np.concatenate([p.evidx for p in photon_list])
             channel = np.concatenate([p.channel for p in photon_list])
+            index = np.concatenate([p.index for p in photon_list])
             return Photons(pos, dir, pol, wavelengths, t,
-                           last_hit_triangles, flags, weights, evidx,channel)
+                           last_hit_triangles, flags, weights, evidx, channel, index)
         else: #internally scalars
             pos = np.asarray([p.pos for p in photon_list])
             dir = np.asarray([p.dir for p in photon_list])
@@ -169,8 +183,9 @@ class Photons(object):
             weights = np.asarray([p.weights for p in photon_list])
             evidx = np.asarray([p.evidx for p in photon_list])
             channel = np.asarray([p.channel for p in photon_list])
+            index = np.asarray([p.index for p in photon_list])
             return Photons(pos, dir, pol, wavelengths, t,
-                           last_hit_triangles, flags, weights, evidx, channel)
+                           last_hit_triangles, flags, weights, evidx, channel, index)
 
     def __add__(self, other):
         '''Concatenate two Photons objects into one list of photons.
@@ -190,8 +205,9 @@ class Photons(object):
         weights = np.concatenate((self.weights, other.weights))
         evidx = np.concatenate((self.evidx, other.evidx))
         channel = np.concatenate((self.channel, other.channel))
+        index = np.concatenate((self.index, other.index))
         return Photons(pos, dir, pol, wavelengths, t,
-                       last_hit_triangles, flags, weights, evidx, channel)
+                       last_hit_triangles, flags, weights, evidx, channel, index)
 
     def __len__(self):
         '''Returns the number of photons in self.'''
@@ -222,7 +238,8 @@ class Photons(object):
         return Photons(self.pos[key], self.dir[key], self.pol[key],
                        self.wavelengths[key], self.t[key],
                        self.last_hit_triangles[key], self.flags[key],
-                       self.weights[key],self.evidx[key],self.channel[key])
+                       self.weights[key], self.evidx[key], self.channel[key],
+                       self.index[key])
 
     def reduced(self, reduction_factor=1.0):
         '''Return a new Photons object with approximately

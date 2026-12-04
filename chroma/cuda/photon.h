@@ -61,13 +61,15 @@ enum
     BULK_REEMIT      = 0x1 << 9,
     CHERENKOV        = 0x1 << 10,
     SCINTILLATION    = 0x1 << 11,
+    ROULETTE_KILL    = 0x1 << 29,
     NAN_ABORT        = 0x1 << 31
 }; // processes
 
 enum { BREAK, CONTINUE, PASS }; // return value from propagate_to_boundary
 
+template <typename RNG>
 __device__ float3
-random_polarization(const float3 &dir, curandState &rng)
+random_polarization(const float3 &dir, RNG &rng)
 {
     float3 ref = (fabsf(dir.z) < 0.9f) ? make_float3(0.0f, 0.0f, 1.0f)
                                        : make_float3(1.0f, 0.0f, 0.0f);
@@ -176,8 +178,9 @@ pick_new_direction(float3 axis, float theta, float phi)
     return make_float3(dirx, diry, dirz);
 }
 
+template <typename RNG>
 __device__ void
-rayleigh_scatter(Photon &p, curandState &rng)
+rayleigh_scatter(Photon &p, RNG &rng)
 {
     float cos_theta = 2.0f*cosf((acosf(1.0f - 2.0f*curand_uniform(&rng))-2*PI)/3.0f);
     if (cos_theta > 1.0f)
@@ -202,8 +205,9 @@ rayleigh_scatter(Photon &p, curandState &rng)
     p.polarization /= norm(p.polarization);
 } // scatter
 
+template <typename RNG>
 __device__
-int propagate_to_boundary(Photon &p, State &s, curandState &rng,
+int propagate_to_boundary(Photon &p, State &s, RNG &rng,
                           bool use_weights=false, int scatter_first=0)
 {
     float absorption_distance = -s.absorption_length*logf(curand_uniform(&rng));
@@ -311,8 +315,9 @@ int propagate_to_boundary(Photon &p, State &s, curandState &rng,
 
 } // propagate_to_boundary
 
+template <typename RNG>
 __noinline__ __device__ void
-propagate_at_boundary(Photon &p, State &s, curandState &rng)
+propagate_at_boundary(Photon &p, State &s, RNG &rng)
 {
     float n1 = s.refractive_index1;
     float n2 = s.refractive_index2;
@@ -390,8 +395,9 @@ propagate_at_specular_reflector(Photon &p, State &s)
     return CONTINUE;
 } // propagate_at_specular_reflector
 
+template <typename RNG>
 __device__ int
-propagate_at_diffuse_reflector(Photon &p, State &s, curandState &rng)
+propagate_at_diffuse_reflector(Photon &p, State &s, RNG &rng)
 {
     float3 n = s.surface_normal;
     float3 ref = (fabsf(n.z) < 0.9f) ? make_float3(0.0f, 0.0f, 1.0f)
@@ -414,8 +420,9 @@ propagate_at_diffuse_reflector(Photon &p, State &s, curandState &rng)
     return CONTINUE;
 } // propagate_at_diffuse_reflector
 
+template <typename RNG>
 __device__ int
-propagate_complex(Photon &p, State &s, curandState &rng, Surface* surface, bool use_weights=false)
+propagate_complex(Photon &p, State &s, RNG &rng, Surface* surface, bool use_weights=false)
 {
     float detect = interp_property(surface, p.wavelength, surface->detect);
     float reflect_specular = interp_property(surface, p.wavelength, surface->reflect_specular);
@@ -583,8 +590,9 @@ propagate_complex(Photon &p, State &s, curandState &rng, Surface* surface, bool 
     }
 } // propagate_complex
 
+template <typename RNG>
 __device__ int
-propagate_at_wls(Photon &p, State &s, curandState &rng, Surface *surface, bool use_weights=false)
+propagate_at_wls(Photon &p, State &s, RNG &rng, Surface *surface, bool use_weights=false)
 {
     float absorb = interp_property(surface, p.wavelength, surface->absorb);
     float reflect_specular = interp_property(surface, p.wavelength, surface->reflect_specular);
@@ -640,8 +648,9 @@ propagate_at_wls(Photon &p, State &s, curandState &rng, Surface *surface, bool u
 } // propagate_at_wls
 
 
+template <typename RNG>
 __noinline__ __device__ int
-propagate_at_dichroic(Photon &p, State &s, curandState &rng, Surface *surface, bool use_weights=false)
+propagate_at_dichroic(Photon &p, State &s, RNG &rng, Surface *surface, bool use_weights=false)
 {
     float incident_angle = get_theta(s.surface_normal, -p.direction);
     
@@ -679,8 +688,9 @@ propagate_at_dichroic(Photon &p, State &s, curandState &rng, Surface *surface, b
 
 } // propagate_at_dichroic
 
+template <typename RNG>
 __device__ int
-propagate_at_surface(Photon &p, State &s, curandState &rng, Geometry *geometry,
+propagate_at_surface(Photon &p, State &s, RNG &rng, Geometry *geometry,
                      bool use_weights=false)
 {
     Surface *surface = geometry->surfaces[s.surface_index];

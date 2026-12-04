@@ -13,85 +13,87 @@
 #define CHROMA_INFINITY __int_as_float(0x7f800000)
 #define CHROMA_EPSILON 1e-6f
 
-/* Tests the intersection between a ray and a triangle.
-   If the ray intersects the triangle, set `distance` to the distance from
-   `origin` to the intersection and return true, else return false.
-   `direction` must be normalized to one. 
-   
-   old impl commented out, new stolen from https://en.wikipedia.org/wiki/M%C3%B6ller%E2%80%93Trumbore_intersection_algorithm
-   likely same algorithm, need to check.
-   
-   */
+/* Watertight ray/triangle intersection (Woop, Benthin, Wald, JCGT 2013).
+   If the ray intersects the triangle at distance > `min_t`, set `distance`
+   and return true, else return false. `direction` must be normalized to one. */
 __device__ bool
 intersect_triangle(const float3 &origin, const float3 &direction,
-		   const Triangle &triangle, float &distance)
+		   const Triangle &triangle, float &distance,
+		   float min_t = CHROMA_EPSILON)
 {
-	/*
-	float3 m1 = triangle.v1-triangle.v0;
-	float3 m2 = triangle.v2-triangle.v0;
-	float3 m3 = -direction;
+    float dx = fabsf(direction.x);
+    float dy = fabsf(direction.y);
+    float dz = fabsf(direction.z);
 
-	Matrix m = make_matrix(m1, m2, m3);
-	
-	float determinant = det(m);
+    int kz;
+    if (dx >= dy && dx >= dz)
+        kz = 0;
+    else if (dy >= dz)
+        kz = 1;
+    else
+        kz = 2;
 
-	if (determinant == 0.0f)
-		return false;
+    int kx = (kz + 1 == 3) ? 0 : kz + 1;
+    int ky = (kx + 1 == 3) ? 0 : kx + 1;
 
-	float3 b = origin-triangle.v0;
+    float d_arr[3] = {direction.x, direction.y, direction.z};
+    if (d_arr[kz] < 0.0f) {
+        int tmp = kx;
+        kx = ky;
+        ky = tmp;
+    }
 
-	float u1 = ((m.a11*m.a22 - m.a12*m.a21)*b.x +
-		    (m.a02*m.a21 - m.a01*m.a22)*b.y +
-		    (m.a01*m.a12 - m.a02*m.a11)*b.z)/determinant;
+    float Sz = 1.0f / d_arr[kz];
+    float Sx = d_arr[kx] * Sz;
+    float Sy = d_arr[ky] * Sz;
 
-	if (u1 < 0.0f || u1 > 1.0f)
-		return false;
+    float3 A3 = triangle.v0 - origin;
+    float3 B3 = triangle.v1 - origin;
+    float3 C3 = triangle.v2 - origin;
 
-	float u2 = ((m.a12*m.a20 - m.a10*m.a22)*b.x +
-		    (m.a00*m.a22 - m.a02*m.a20)*b.y +
-		    (m.a02*m.a10 - m.a00*m.a12)*b.z)/determinant;
+    float A[3] = {A3.x, A3.y, A3.z};
+    float B[3] = {B3.x, B3.y, B3.z};
+    float C[3] = {C3.x, C3.y, C3.z};
 
-	if (u2 < 0.0f || u2 > 1.0f)
-		return false;
+    float Ax = __fsub_rn(A[kx], __fmul_rn(Sx, A[kz]));
+    float Ay = __fsub_rn(A[ky], __fmul_rn(Sy, A[kz]));
+    float Bx = __fsub_rn(B[kx], __fmul_rn(Sx, B[kz]));
+    float By = __fsub_rn(B[ky], __fmul_rn(Sy, B[kz]));
+    float Cx = __fsub_rn(C[kx], __fmul_rn(Sx, C[kz]));
+    float Cy = __fsub_rn(C[ky], __fmul_rn(Sy, C[kz]));
 
-	float u3 = ((m.a10*m.a21 - m.a11*m.a20)*b.x +
-		    (m.a01*m.a20 - m.a00*m.a21)*b.y +
-		    (m.a00*m.a11 - m.a01*m.a10)*b.z)/determinant;
+    // Non-contracted IEEE-754 edge functions so shared edges are strictly
+    // antisymmetric even when compiled with --use_fast_math.
+    float U = __fsub_rn(__fmul_rn(Cx, By), __fmul_rn(Cy, Bx));
+    float V = __fsub_rn(__fmul_rn(Ax, Cy), __fmul_rn(Ay, Cx));
+    float W = __fsub_rn(__fmul_rn(Bx, Ay), __fmul_rn(By, Ax));
 
-	if (u3 <= 0.0f || (1.0f-u1-u2) < -EPSILON)
-		return false;
+    // Double-precision fallback on exact edge tie for strict watertightness
+    if (U == 0.0f || V == 0.0f || W == 0.0f) {
+        U = (float)((double)Cx * (double)By - (double)Cy * (double)Bx);
+        V = (float)((double)Ax * (double)Cy - (double)Ay * (double)Cx);
+        W = (float)((double)Bx * (double)Ay - (double)By * (double)Ax);
+    }
 
-	distance = u3;
+    if ((U < 0.0f || V < 0.0f || W < 0.0f) &&
+        (U > 0.0f || V > 0.0f || W > 0.0f))
+        return false;
 
-	return true;
-	*/
-        float3 edge1, edge2, h, s, q;
-        float a,f,u,v;
-        edge1 = triangle.v1 - triangle.v0;
-        edge2 = triangle.v2 - triangle.v0;
-        h = cross(direction,edge2);
-        a = dot(edge1,h);
-        if (a > -FLT_EPSILON && a < FLT_EPSILON)
-            return false;    // This ray is parallel to this triangle.
-        f = 1.0f/a;
-        s = origin - triangle.v0;
-        u = f * dot(s,h);
-        if (u < -CHROMA_EPSILON || u > 1.0f+CHROMA_EPSILON)
-            return false;
-        q = cross(s,edge1);
-        v = f * dot(direction,q);
-        if (v < -CHROMA_EPSILON || u + v > 1.0f+CHROMA_EPSILON)
-            return false;
-        // At this stage we can compute t to find out where the intersection point is on the line.
-        float t = f * dot(edge2,q);
-        if (t > CHROMA_EPSILON && t < CHROMA_INFINITY) // ray intersection
-        {
-            //outIntersectionPoint = origin + direction * t;
-            distance = t;
-            return true;
-        }
-        else // This means that there is a line intersection but not a ray intersection.
-            return false;
+    float det = U + V + W;
+    if (det == 0.0f)
+        return false;
+
+    float Az = Sz * A[kz];
+    float Bz = Sz * B[kz];
+    float Cz = Sz * C[kz];
+    float T = U * Az + V * Bz + W * Cz;
+
+    float t = T / det;
+    if (t > min_t && t < CHROMA_INFINITY) {
+        distance = t;
+        return true;
+    }
+    return false;
 }
 
 /* Tests the intersection between a ray and an axis-aligned box defined by
@@ -106,9 +108,9 @@ intersect_triangle(const float3 &origin, const float3 &direction,
 __device__ bool
 intersect_box(const float3 &origin, const float3 &neg_origin_inv_dir, const float3 &inv_dir,
 	      const float3 &lower_bound, const float3 &upper_bound,
-	      float& distance_to_box)
+	      float& distance_to_box, float min_t = 0.0f)
 {
-	float tmin = 0.0f, tmax = CHROMA_INFINITY;
+	float tmin = min_t, tmax = CHROMA_INFINITY;
 	float t0, t1;
 
 	// X
@@ -118,7 +120,7 @@ intersect_box(const float3 &origin, const float3 &neg_origin_inv_dir, const floa
 	
 	  tmin = fmaxf(tmin, fminf(t0, t1));
 	  tmax = fminf(tmax, fmaxf(t0, t1));
-	} else if (origin.x < lower_bound.x || origin.x > upper_bound.x) {
+	} else if (origin.x < lower_bound.x + min_t || origin.x > upper_bound.x - min_t) {
 	  return false;
 	}
 
@@ -129,7 +131,7 @@ intersect_box(const float3 &origin, const float3 &neg_origin_inv_dir, const floa
 	
 	  tmin = fmaxf(tmin, fminf(t0, t1));
 	  tmax = fminf(tmax, fmaxf(t0, t1));
-	} else if (origin.y < lower_bound.y || origin.y > upper_bound.y) {
+	} else if (origin.y < lower_bound.y + min_t || origin.y > upper_bound.y - min_t) {
 	  return false;
 	}
 
@@ -140,14 +142,14 @@ intersect_box(const float3 &origin, const float3 &neg_origin_inv_dir, const floa
 	
 	  tmin = fmaxf(tmin, fminf(t0, t1));
 	  tmax = fminf(tmax, fmaxf(t0, t1));
-	} else if (origin.z < lower_bound.z || origin.z > upper_bound.z) {
+	} else if (origin.z < lower_bound.z + min_t || origin.z > upper_bound.z - min_t) {
 	  return false;
 	}
 
 	if (tmin > tmax)
 		return false;
 
-	distance_to_box = tmin;
+	distance_to_box = fmaxf(0.0f, tmin);
 
 	return true;
 }

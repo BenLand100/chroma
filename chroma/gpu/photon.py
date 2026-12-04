@@ -7,7 +7,7 @@ import pycuda.driver as cuda
 from chroma.tools import profile_if_possible
 from chroma import event
 from chroma.gpu.tools import get_cu_module, cuda_options, GPUFuncs, \
-    chunk_iterator, to_float3
+    chunk_iterator, to_float3, get_rng_seed
 
 
 class GPUPhotons(object):
@@ -80,6 +80,7 @@ class GPUPhotons(object):
         # Save the duplication information for the iterate_copies() method
         self.true_nphotons = nphotons
         self.ncopies = ncopies
+        self._steps_propagated = 0
 
     def get(self):
         pos = self.pos.get().view(np.float32).reshape((len(self.pos),3))
@@ -150,6 +151,7 @@ class GPUPhotons(object):
         weights = ga.empty(shape=reduced_nphotons, dtype=np.float32)
         evidx = ga.empty(shape=reduced_nphotons, dtype=np.uint32)
         channels = ga.empty(shape=reduced_nphotons, dtype=np.int32)
+        indices = ga.empty(shape=reduced_nphotons, dtype=np.int32)
 
         # Copy hits
         index_counter_gpu.fill(0)
@@ -162,7 +164,7 @@ class GPUPhotons(object):
                                         gpu_detector.detector_gpu,
                                         index_counter_gpu, 
                                         self.pos, self.dir, self.wavelengths, self.pol, self.t, self.flags, self.last_hit_triangles, self.weights, self.evidx,
-                                        pos, dir, wavelengths, pol, t, flags, last_hit_triangles, weights, evidx, channels,
+                                        pos, dir, wavelengths, pol, t, flags, last_hit_triangles, weights, evidx, channels, indices,
                                         block=(nthreads_per_block,1,1), 
                                         grid=(blocks, 1))
         assert index_counter_gpu.get()[0] == reduced_nphotons
@@ -177,7 +179,8 @@ class GPUPhotons(object):
         weights = weights.get()
         evidx = evidx.get()
         channels = channels.get()
-        return event.Photons(pos, dir, pol, wavelengths, t, last_hit_triangles, flags, weights, evidx, channels)
+        indices = indices.get() - np.int32(start_photon)
+        return event.Photons(pos, dir, pol, wavelengths, t, last_hit_triangles, flags, weights, evidx, channels, indices)
         
     def iterate_copies(self):
         '''Returns an iterator that yields GPUPhotonsSlice objects
@@ -195,22 +198,95 @@ class GPUPhotons(object):
                                   evidx=self.evidx[window])
 
     @profile_if_possible
-    def propagate(self, gpu_geometry, rng_states, nthreads_per_block=64,
+    def propagate(self, gpu_geometry, rng_states=None, nthreads_per_block=64,
                   max_blocks=1024, max_steps=10, use_weights=False,
-                  scatter_first=0, track=False):
+                  scatter_first=0, track=False, seed=None,
+                  photon_id_offset=0, step_offset=None,
+                  roulette_threshold=0.0, persistent=True):
         """Propagate photons on GPU to termination or max_steps, whichever
         comes first.
 
+        Uses stateless counter-based Philox-4x32-10 RNG keyed by
+        ``(seed, photon_id + photon_id_offset, step)``, so results are
+        deterministic independent of batch size, thread/block configuration,
+        or tracking mode.
+
+        When ``persistent=True`` (the default, used whenever ``track=False``
+        and ``nthreads_per_block`` is a positive multiple of 32), launches a
+        single persistent-thread work-stealing kernel that keeps photons in
+        registers and refills idle warp lanes dynamically from a global work
+        counter.
+
+        When ``use_weights=True`` and ``roulette_threshold > 0``, unbiased
+        Russian roulette is applied after each surviving step when a photon's
+        weight falls below ``roulette_threshold``.
+
         May be called repeatedly without reloading photon information if
         single-stepping through photon history.
-
-        ..warning::
-            `rng_states` must have at least `nthreads_per_block`*`max_blocks`
-            number of curandStates.
         """
+        if roulette_threshold < 0.0 or roulette_threshold > 1.0:
+            raise ValueError('roulette_threshold must be in [0.0, 1.0].')
         nphotons = self.pos.size
         if nphotons == 0:
             return ([], []) if track else None
+        if max_steps <= 0:
+            if track:
+                input_queue = np.empty(shape=nphotons, dtype=np.uint32)
+                for copy in range(self.ncopies):
+                    input_queue[copy::self.ncopies] = np.arange(self.true_nphotons, dtype=np.uint32) + copy * self.true_nphotons
+                input_queue_gpu = ga.to_gpu(input_queue)
+                return ([input_queue], [self.copy_queue(input_queue_gpu, nphotons).get()])
+            return None
+
+        rng_seed = int(seed) if seed is not None else get_rng_seed(rng_states)
+        base_step = self._steps_propagated if step_offset is None else int(step_offset)
+
+        if persistent and not track and nthreads_per_block >= 32 and (nthreads_per_block % 32 == 0):
+            func = self.gpu_funcs.propagate_persistent
+            dev = cuda.Context.get_device()
+            num_sms = dev.get_attribute(cuda.device_attribute.MULTIPROCESSOR_COUNT)
+            max_regs_sm = dev.get_attribute(cuda.device_attribute.MAX_REGISTERS_PER_MULTIPROCESSOR)
+            max_threads_sm = dev.get_attribute(cuda.device_attribute.MAX_THREADS_PER_MULTIPROCESSOR)
+            regs_per_thread = max(1, int(func.num_regs))
+            # Estimate resident blocks/SM from register and thread limits
+            # (warp register granularity is 256 regs on Volta/Turing/Ampere/Ada/Hopper).
+            warps_per_block = nthreads_per_block // 32
+            regs_per_warp = ((regs_per_thread * 32 + 255) // 256) * 256
+            blocks_by_regs = max_regs_sm // max(1, regs_per_warp * warps_per_block)
+            blocks_by_threads = max_threads_sm // nthreads_per_block
+            blocks_per_sm = max(1, min(blocks_by_regs, blocks_by_threads))
+            needed_blocks = (nphotons + nthreads_per_block - 1) // nthreads_per_block
+            grid_blocks = min(needed_blocks, num_sms * blocks_per_sm)
+            if max_blocks is not None and max_blocks > 0:
+                grid_blocks = min(grid_blocks, int(max_blocks))
+            grid_blocks = max(1, int(grid_blocks))
+
+            counters_gpu = getattr(self, '_persistent_counters', None)
+            if counters_gpu is None:
+                counters_gpu = ga.zeros(shape=2, dtype=np.uint32)
+                self._persistent_counters = counters_gpu
+            else:
+                counters_gpu.fill(0)
+
+            func(
+                np.int32(nphotons), np.int32(self.true_nphotons), np.int32(self.ncopies),
+                counters_gpu,
+                np.uint64(rng_seed), np.uint64(photon_id_offset),
+                np.uint32(base_step),
+                self.pos, self.dir, self.wavelengths, self.pol, self.t,
+                self.flags, self.last_hit_triangles, self.weights,
+                np.int32(max_steps), np.int32(use_weights), np.int32(scatter_first),
+                np.float32(roulette_threshold),
+                gpu_geometry.gpudata,
+                block=(nthreads_per_block, 1, 1), grid=(grid_blocks, 1))
+
+            if step_offset is None:
+                self._steps_propagated += int(max_steps)
+
+            if counters_gpu[1:2].get()[0]:
+                print("WARNING: ABORTED PHOTONS", file=sys.stderr)
+            return
+
         step = 0
         input_queue = np.empty(shape=nphotons+1, dtype=np.uint32)
         input_queue[0] = 0
@@ -238,7 +314,17 @@ class GPUPhotons(object):
 
             for first_photon, photons_this_round, blocks in \
                     chunk_iterator(nphotons, nthreads_per_block, max_blocks):
-                self.gpu_funcs.propagate(np.int32(first_photon), np.int32(photons_this_round), input_queue_gpu[1:], output_queue_gpu, rng_states, self.pos, self.dir, self.wavelengths, self.pol, self.t, self.flags, self.last_hit_triangles, self.weights, self.evidx, np.int32(nsteps), np.int32(use_weights), np.int32(scatter_first), gpu_geometry.gpudata, block=(nthreads_per_block,1,1), grid=(blocks, 1))
+                self.gpu_funcs.propagate(
+                    np.int32(first_photon), np.int32(photons_this_round),
+                    input_queue_gpu[1:], output_queue_gpu,
+                    np.uint64(rng_seed), np.uint64(photon_id_offset),
+                    np.uint32(base_step + step),
+                    self.pos, self.dir, self.wavelengths, self.pol, self.t,
+                    self.flags, self.last_hit_triangles, self.weights, self.evidx,
+                    np.int32(nsteps), np.int32(use_weights), np.int32(scatter_first),
+                    np.float32(roulette_threshold),
+                    gpu_geometry.gpudata,
+                    block=(nthreads_per_block,1,1), grid=(blocks, 1))
             
             if track: #save the next step for all photons in the input queue
                 step_photon_ids.append(input_queue_gpu[1:nphotons+1].get())
@@ -257,6 +343,9 @@ class GPUPhotons(object):
                 nphotons = input_queue_gpu[:1].get()[0] - 1
                 if nphotons == 0:
                     break
+
+        if step_offset is None:
+            self._steps_propagated += step
 
         if ga.max(self.flags).get() & (1 << 31):
             print("WARNING: ABORTED PHOTONS", file=sys.stderr)
@@ -368,6 +457,7 @@ class GPUPhotonsSlice(GPUPhotons):
 
         self.true_nphotons = len(pos)
         self.ncopies = 1
+        self._steps_propagated = 0
 
     def __del__(self):
         pass # Do nothing, because we don't own any of our GPU memory

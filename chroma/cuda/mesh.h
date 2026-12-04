@@ -14,12 +14,13 @@
    less than `min_distance`, return true, else return false. */
 __device__ bool
 intersect_node(const float3 &origin, const float3 &neg_origin_inv_dir, const float3 &inv_dir,
-	       Geometry *g, const Node &node, const float min_distance=-1.0f)
+	       Geometry *g, const Node &node, const float min_distance=-1.0f,
+	       const float box_min_t=0.0f)
 {
     float distance_to_box;
 
     if (intersect_box(origin, neg_origin_inv_dir, inv_dir, node.lower, node.upper,
-		      distance_to_box)) {
+		      distance_to_box, box_min_t)) {
 	if (min_distance < 0.0f)
 	    return true;
 
@@ -47,12 +48,30 @@ intersect_mesh(const float3 &origin, const float3& direction, Geometry *g,
     float distance;
     min_distance = -1.0f;
 
+    float plane_tol = 0.0f;
+    float coplanar_tol = 0.0f;
+    unsigned int last_code = 0;
+    int current_mat = -1;
+    if (last_hit_triangle != -1) {
+	float max_coord = fmaxf(1.0f, fmaxf(fabsf(origin.x),
+					    fmaxf(fabsf(origin.y), fabsf(origin.z))));
+	plane_tol = fmaxf(CHROMA_EPSILON, 16.0f * FLT_EPSILON * max_coord);
+	coplanar_tol = fmaxf(CHROMA_EPSILON, 128.0f * FLT_EPSILON * max_coord);
+	Triangle last_t = get_triangle(g, last_hit_triangle);
+	last_code = g->material_codes[last_hit_triangle];
+	float3 n_last = cross(last_t.v1 - last_t.v0, last_t.v2 - last_t.v0);
+	current_mat = (dot(direction, n_last) > 0.0f)
+	    ? (int)((last_code >> 16) & 0xFFu)
+	    : (int)((last_code >> 24) & 0xFFu);
+    }
+    float box_min_t = -coplanar_tol;
+
     Node root = get_node(g, 0);
 
     float3 neg_origin_inv_dir = -origin / direction;
     float3 inv_dir = 1.0f / direction;
 
-    if (!intersect_node(origin, neg_origin_inv_dir, inv_dir, g, root, min_distance))
+    if (!intersect_node(origin, neg_origin_inv_dir, inv_dir, g, root, min_distance, box_min_t))
 	return -1;
 
     uint2 stack[STACK_SIZE];
@@ -68,15 +87,37 @@ intersect_mesh(const float3 &origin, const float3& direction, Geometry *g,
 	for (unsigned int i=first_child; i < first_child + nchild; i++) {
 	    Node node = get_node(g, i);
 
-	    if (intersect_node(origin, neg_origin_inv_dir, inv_dir, g, node, min_distance)) {
+	    if (intersect_node(origin, neg_origin_inv_dir, inv_dir, g, node, min_distance, box_min_t)) {
 
 		if (node.nchild == 0) { /* leaf node */
 		    // This node wraps a triangle
 
 		    if (node.child != last_hit_triangle) {
 			// Can't hit same triangle twice in a row
-			Triangle t = get_triangle(g, node.child);			
-			if (intersect_triangle(origin, direction, t, distance)) {
+			Triangle t = get_triangle(g, node.child);
+			bool allow_coplanar = (last_hit_triangle != -1 &&
+					       g->material_codes[node.child] != last_code);
+			float tri_min_t = allow_coplanar ? -coplanar_tol : CHROMA_EPSILON;
+			if (intersect_triangle(origin, direction, t, distance, tri_min_t)) {
+			    if (allow_coplanar && distance <= coplanar_tol) {
+				// Coplanar face check: for hits within plane_tol of the ray origin's
+				// plane, accept only when photon is on the incident side of the face.
+				unsigned int cand_code = g->material_codes[node.child];
+				float3 n_cand = cross(t.v1 - t.v0, t.v2 - t.v0);
+				float n_len = norm(n_cand);
+				bool near_plane = (n_len > 0.0f &&
+						   fabsf(distance) * fabsf(dot(direction, n_cand)) <= plane_tol * n_len);
+				if (distance <= CHROMA_EPSILON && !near_plane)
+				    continue;
+				if (near_plane) {
+				    int cand_mat1 = (dot(direction, n_cand) > 0.0f)
+					? (int)((cand_code >> 24) & 0xFFu)
+					: (int)((cand_code >> 16) & 0xFFu);
+				    if (cand_mat1 != current_mat)
+					continue;
+				    distance = fmaxf(0.0f, distance);
+				}
+			    }
 
 			    if (triangle_index == -1 || distance < min_distance) {
 				triangle_index = node.child;

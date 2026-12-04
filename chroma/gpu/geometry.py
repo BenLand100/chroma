@@ -10,6 +10,86 @@ from chroma.gpu.tools import get_cu_module, get_cu_source, cuda_options, \
 
 from chroma.log import logger
 
+
+def _validate_cdf(name, cdf):
+    if not np.all(np.isfinite(cdf)):
+        raise ValueError(f'{name} contains non-finite values.')
+    if np.any(cdf < -1e-5) or np.any(cdf > 1.0 + 1e-5):
+        raise ValueError(f'{name} values must be in [0, 1].')
+    if len(cdf) >= 2 and np.any(np.diff(cdf) < -1e-5):
+        raise ValueError(f'{name} must be monotonically non-decreasing.')
+    if len(cdf) > 0 and cdf[-1] < 1.0 - 1e-3:
+        raise ValueError(f'{name} must be normalized to end at 1.0 (got {float(cdf[-1])}).')
+
+
+def _validate_material_tables(material, refractive_index, absorption_length, scattering_length,
+                              comp_probs, comp_wvl_cdfs, comp_time_cdfs, comp_abs_lengths):
+    mname = getattr(material, 'name', repr(material))
+    if not np.all(np.isfinite(refractive_index)) or np.any(refractive_index <= 0.0):
+        raise ValueError(f'Material "{mname}" refractive_index must be finite and positive.')
+    if np.any(np.isnan(absorption_length)) or np.any(absorption_length < 0.0):
+        raise ValueError(f'Material "{mname}" absorption_length must be non-negative and not NaN.')
+    if np.any(np.isnan(scattering_length)) or np.any(scattering_length < 0.0):
+        raise ValueError(f'Material "{mname}" scattering_length must be non-negative and not NaN.')
+    for idx, (prob, wvl_cdf, time_cdf, comp_abs) in enumerate(
+            zip(comp_probs, comp_wvl_cdfs, comp_time_cdfs, comp_abs_lengths)):
+        if not np.all(np.isfinite(prob)) or np.any(prob < -1e-5) or np.any(prob > 1.0 + 1e-5):
+            raise ValueError(f'Material "{mname}" comp_reemission_prob[{idx}] must be in [0, 1].')
+        if np.any(np.isnan(comp_abs)) or np.any(comp_abs < 0.0):
+            raise ValueError(f'Material "{mname}" comp_absorption_length[{idx}] must be non-negative and not NaN.')
+        if np.any(prob > 0.0):
+            _validate_cdf(f'Material "{mname}" comp_reemission_wvl_cdf[{idx}]', wvl_cdf)
+            _validate_cdf(f'Material "{mname}" comp_reemission_time_cdf[{idx}]', time_cdf)
+
+
+def _validate_surface_tables(surface, detect, absorb, reemit, reflect_diffuse, reflect_specular,
+                             eta, k, reemission_cdf, dichroic_reflects=None, dichroic_transmits=None):
+    sname = getattr(surface, 'name', repr(surface))
+    model = int(surface.model)
+    if model in (0, 2):  # SURFACE_DEFAULT, SURFACE_WLS
+        for field_name, arr in (
+            ('detect', detect),
+            ('absorb', absorb),
+            ('reemit', reemit),
+            ('reflect_diffuse', reflect_diffuse),
+            ('reflect_specular', reflect_specular),
+        ):
+            if not np.all(np.isfinite(arr)) or np.any(arr < -1e-5) or np.any(arr > 1.0 + 1e-5):
+                raise ValueError(f'Surface "{sname}" {field_name} must be finite and in [0, 1].')
+        if model == 0:  # SURFACE_DEFAULT: all 5 channels are mutually exclusive
+            total = detect + absorb + reemit + reflect_diffuse + reflect_specular
+        else:  # SURFACE_WLS: reemit is conditional on absorb
+            total = detect + absorb + reflect_diffuse + reflect_specular
+        if np.any(total > 1.0 + 1e-4):
+            raise ValueError(
+                f'Surface "{sname}" probabilities sum to > 1.0 (max {float(np.max(total)):.6f}).'
+            )
+        if np.any(reemit > 0.0):
+            _validate_cdf(f'Surface "{sname}" reemission_cdf', reemission_cdf)
+    elif model == 1:  # SURFACE_COMPLEX
+        if not np.all(np.isfinite(eta)) or np.any(eta <= 0.0):
+            raise ValueError(f'Surface "{sname}" eta must be finite and positive for complex model.')
+        if not np.all(np.isfinite(k)) or np.any(k < 0.0):
+            raise ValueError(f'Surface "{sname}" k must be finite and non-negative for complex model.')
+        if not np.all(np.isfinite(detect)) or np.any(detect < -1e-5) or np.any(detect > 1.0 + 1e-5):
+            raise ValueError(f'Surface "{sname}" detect must be finite and in [0, 1].')
+        if not np.isfinite(surface.thickness) or surface.thickness < 0.0:
+            raise ValueError(f'Surface "{sname}" thickness must be finite and non-negative.')
+    elif model == 3:  # SURFACE_DICHROIC
+        if not surface.dichroic_props or len(surface.dichroic_props.angles) == 0:
+            raise ValueError(f'Surface "{sname}" dichroic model requires non-empty dichroic_props.')
+        angles = np.asarray(surface.dichroic_props.angles, dtype=np.float32)
+        if not np.all(np.isfinite(angles)) or (len(angles) >= 2 and np.any(np.diff(angles) < 0.0)):
+            raise ValueError(f'Surface "{sname}" dichroic_props.angles must be finite and non-decreasing.')
+        for idx, (r, t) in enumerate(zip(dichroic_reflects, dichroic_transmits)):
+            if not np.all(np.isfinite(r)) or np.any(r < -1e-5) or np.any(r > 1.0 + 1e-5):
+                raise ValueError(f'Surface "{sname}" dichroic_reflect[{idx}] must be finite and in [0, 1].')
+            if not np.all(np.isfinite(t)) or np.any(t < -1e-5) or np.any(t > 1.0 + 1e-5):
+                raise ValueError(f'Surface "{sname}" dichroic_transmit[{idx}] must be finite and in [0, 1].')
+            if np.any(r + t > 1.0 + 1e-4):
+                raise ValueError(f'Surface "{sname}" dichroic reflect + transmit exceeds 1.0 at angle index {idx}.')
+
+
 class GPUGeometry(object):
     def __init__(self, geometry, wavelengths=None, times=None, print_usage=False, min_free_gpu_mem=300e6):
         if wavelengths is None:
@@ -51,25 +131,33 @@ class GPUGeometry(object):
                 raise Exception('one or more triangles is missing a material.')
 
             refractive_index = interp_material_property(wavelengths, material.refractive_index)
-            refractive_index_gpu = ga.to_gpu(refractive_index)
             absorption_length = interp_material_property(wavelengths, material.absorption_length)
-            absorption_length_gpu = ga.to_gpu(absorption_length)
             scattering_length = interp_material_property(wavelengths, material.scattering_length)
-            scattering_length_gpu = ga.to_gpu(scattering_length)
             num_comp = len(material.comp_reemission_prob)
-            comp_reemission_prob_gpu = [ga.to_gpu(interp_material_property(wavelengths, component)) for component in material.comp_reemission_prob]
+            assert num_comp == len(material.comp_reemission_wvl_cdf), 'component arrays must be same length'
+            assert num_comp == len(material.comp_reemission_time_cdf), 'component arrays must be same length'
+            assert num_comp == len(material.comp_absorption_length), 'component arrays must be same length'
+            comp_probs = [interp_material_property(wavelengths, component) for component in material.comp_reemission_prob]
+            comp_wvl_cdfs = [interp_material_property(wavelengths, component) for component in material.comp_reemission_wvl_cdf]
+            comp_time_cdfs = [interp_material_property(times, component) for component in material.comp_reemission_time_cdf]
+            comp_abs_lengths = [interp_material_property(wavelengths, component) for component in material.comp_absorption_length]
+
+            _validate_material_tables(material, refractive_index, absorption_length, scattering_length,
+                                      comp_probs, comp_wvl_cdfs, comp_time_cdfs, comp_abs_lengths)
+
+            refractive_index_gpu = ga.to_gpu(refractive_index)
+            absorption_length_gpu = ga.to_gpu(absorption_length)
+            scattering_length_gpu = ga.to_gpu(scattering_length)
+            comp_reemission_prob_gpu = [ga.to_gpu(arr) for arr in comp_probs]
             self.material_data.append(comp_reemission_prob_gpu)
             comp_reemission_prob_gpu = np.uint64(0) if len(comp_reemission_prob_gpu) == 0 else make_gpu_struct(8*len(comp_reemission_prob_gpu), comp_reemission_prob_gpu)
-            assert num_comp == len(material.comp_reemission_wvl_cdf), 'component arrays must be same length'
-            comp_reemission_wvl_cdf_gpu = [ga.to_gpu(interp_material_property(wavelengths, component)) for component in material.comp_reemission_wvl_cdf]
+            comp_reemission_wvl_cdf_gpu = [ga.to_gpu(arr) for arr in comp_wvl_cdfs]
             self.material_data.append(comp_reemission_wvl_cdf_gpu)
             comp_reemission_wvl_cdf_gpu = np.uint64(0) if len(comp_reemission_wvl_cdf_gpu) == 0 else make_gpu_struct(8*len(comp_reemission_wvl_cdf_gpu), comp_reemission_wvl_cdf_gpu)
-            assert num_comp == len(material.comp_reemission_time_cdf), 'component arrays must be same length'
-            comp_reemission_time_cdf_gpu = [ga.to_gpu(interp_material_property(times, component)) for component in material.comp_reemission_time_cdf]
+            comp_reemission_time_cdf_gpu = [ga.to_gpu(arr) for arr in comp_time_cdfs]
             self.material_data.append(comp_reemission_time_cdf_gpu)
             comp_reemission_time_cdf_gpu = np.uint64(0) if len(comp_reemission_time_cdf_gpu) == 0 else make_gpu_struct(8*len(comp_reemission_time_cdf_gpu), comp_reemission_time_cdf_gpu)
-            assert num_comp == len(material.comp_absorption_length), 'component arrays must be same length'
-            comp_absorption_length_gpu = [ga.to_gpu(interp_material_property(wavelengths, component)) for component in material.comp_absorption_length]
+            comp_absorption_length_gpu = [ga.to_gpu(arr) for arr in comp_abs_lengths]
             self.material_data.append(comp_absorption_length_gpu)
             comp_absorption_length_gpu = np.uint64(0) if len(comp_absorption_length_gpu) == 0 else make_gpu_struct(8*len(comp_absorption_length_gpu), comp_absorption_length_gpu)
 
@@ -116,20 +204,31 @@ class GPUGeometry(object):
                 continue
 
             detect = interp_material_property(wavelengths, surface.detect)
-            detect_gpu = ga.to_gpu(detect)
             absorb = interp_material_property(wavelengths, surface.absorb)
-            absorb_gpu = ga.to_gpu(absorb)
             reemit = interp_material_property(wavelengths, surface.reemit)
-            reemit_gpu = ga.to_gpu(reemit)
             reflect_diffuse = interp_material_property(wavelengths, surface.reflect_diffuse)
-            reflect_diffuse_gpu = ga.to_gpu(reflect_diffuse)
             reflect_specular = interp_material_property(wavelengths, surface.reflect_specular)
-            reflect_specular_gpu = ga.to_gpu(reflect_specular)
             eta = interp_material_property(wavelengths, surface.eta)
-            eta_gpu = ga.to_gpu(eta)
             k = interp_material_property(wavelengths, surface.k)
-            k_gpu = ga.to_gpu(k)
             reemission_cdf = interp_material_property(wavelengths, surface.reemission_cdf)
+
+            dichroic_reflects = None
+            dichroic_transmits = None
+            if surface.dichroic_props:
+                props = surface.dichroic_props
+                dichroic_reflects = [interp_material_property(wavelengths, props.dichroic_reflect[j]) for j in range(len(props.angles))]
+                dichroic_transmits = [interp_material_property(wavelengths, props.dichroic_transmit[j]) for j in range(len(props.angles))]
+
+            _validate_surface_tables(surface, detect, absorb, reemit, reflect_diffuse, reflect_specular,
+                                     eta, k, reemission_cdf, dichroic_reflects, dichroic_transmits)
+
+            detect_gpu = ga.to_gpu(detect)
+            absorb_gpu = ga.to_gpu(absorb)
+            reemit_gpu = ga.to_gpu(reemit)
+            reflect_diffuse_gpu = ga.to_gpu(reflect_diffuse)
+            reflect_specular_gpu = ga.to_gpu(reflect_specular)
+            eta_gpu = ga.to_gpu(eta)
+            k_gpu = ga.to_gpu(k)
             reemission_cdf_gpu = ga.to_gpu(reemission_cdf)
             
             if surface.dichroic_props:
@@ -139,14 +238,12 @@ class GPUGeometry(object):
                 angles_gpu = ga.to_gpu(np.asarray(props.angles,dtype=np.float32))
                 self.surface_data.append(angles_gpu)
                 
-                for i,angle in enumerate(props.angles):
-                    dichroic_reflect = interp_material_property(wavelengths, props.dichroic_reflect[i])
-                    dichroic_reflect_gpu = ga.to_gpu(dichroic_reflect)
+                for j in range(len(props.angles)):
+                    dichroic_reflect_gpu = ga.to_gpu(dichroic_reflects[j])
                     self.surface_data.append(dichroic_reflect_gpu)
                     reflect_pointers.append(dichroic_reflect_gpu)
                     
-                    dichroic_transmit = interp_material_property(wavelengths, props.dichroic_transmit[i])
-                    dichroic_transmit_gpu = ga.to_gpu(dichroic_transmit)
+                    dichroic_transmit_gpu = ga.to_gpu(dichroic_transmits[j])
                     self.surface_data.append(dichroic_transmit_gpu)
                     transmit_pointers.append(dichroic_transmit_gpu)
                 

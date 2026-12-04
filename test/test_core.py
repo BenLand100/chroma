@@ -50,6 +50,29 @@ class TestCorePython(unittest.TestCase):
         self.assertEqual(len(joined), 2)
         self.assertTrue(np.allclose(joined.wavelengths, [400, 500]))
 
+    def test_photons_index_join_add_and_slice(self):
+        """Photons.index must default to -1 and be preserved across join, +, and slicing."""
+        n = 5
+        pos = np.zeros((n, 3), dtype=np.float32)
+        d = np.tile([0.0, 0.0, 1.0], (n, 1)).astype(np.float32)
+        pol = np.tile([1.0, 0.0, 0.0], (n, 1)).astype(np.float32)
+        wl = np.full(n, 450.0, dtype=np.float32)
+
+        p_default = Photons(pos, d, pol, wl)
+        np.testing.assert_array_equal(p_default.index, np.full(n, -1, dtype=np.int32))
+
+        p_a = Photons(pos[:2], d[:2], pol[:2], wl[:2], index=[10, 20])
+        p_b = Photons(pos[2:], d[2:], pol[2:], wl[2:], index=[30, 40, 50])
+        p_sum = p_a + p_b
+        np.testing.assert_array_equal(p_sum.index, [10, 20, 30, 40, 50])
+
+        p_join = Photons.join([p_a, p_b])
+        np.testing.assert_array_equal(p_join.index, [10, 20, 30, 40, 50])
+
+        p_slice = p_sum[1:4]
+        np.testing.assert_array_equal(p_slice.index, [20, 30, 40])
+        self.assertEqual(int(p_sum[2].index[0]), 30)
+
     def test_sample_flashlight_directions(self):
         """sample.flashlight must handle +z, -z, and oblique directions without NaNs."""
         for direction in [(0, 0, 1), (0, 0, -1), (0, 0, 5), (1, 2, -3)]:

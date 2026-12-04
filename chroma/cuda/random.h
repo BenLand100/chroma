@@ -6,14 +6,16 @@
 #include "physical_constants.h"
 #include "interpolate.h"
 
+template <typename RNG>
 __device__ float
-uniform(curandState *s, const float &low, const float &high)
+uniform(RNG *s, const float &low, const float &high)
 {
     return low + curand_uniform(s)*(high-low);
 }
 
+template <typename RNG>
 __device__ float3
-uniform_sphere(curandState *s)
+uniform_sphere(RNG *s)
 {
     float theta = uniform(s, 0.0f, 2*PI);
     float u = uniform(s, -1.0f, 1.0f);
@@ -24,15 +26,17 @@ uniform_sphere(curandState *s)
 
 // Draw a random sample given a cumulative distribution function
 // Assumptions: ncdf >= 2, cdf_y[0] is 0.0, and cdf_y[ncdf-1] is 1.0
+template <typename RNG>
 __device__ float
-sample_cdf(curandState *rng, int ncdf, float *cdf_x, float *cdf_y)
+sample_cdf(RNG *rng, int ncdf, float *cdf_x, float *cdf_y)
 {
     return interp(curand_uniform(rng),ncdf,cdf_y,cdf_x);
 }
 
 // Sample from a uniformly-sampled CDF
+template <typename RNG>
 __device__ float
-sample_cdf(curandState *rng, int ncdf, float x0, float delta, float *cdf_y)
+sample_cdf(RNG *rng, int ncdf, float x0, float delta, float *cdf_y)
 {
     float u = curand_uniform(rng);
 

@@ -53,6 +53,7 @@ class Simulation(object):
             self.gpu_geometry = gpu.GPUGeometry(detector)
 
         self.rng_states = gpu.get_rng_states(self.nthreads_per_block*self.max_blocks, seed=self.seed)
+        self._photon_id_offset = 0
 
         self.pdf_config = None
 
@@ -84,7 +85,7 @@ class Simulation(object):
             iterable = self.photon_generator.generate_events(iterable)
         return iterable
 
-    def _simulate_batch(self,batch_events,keep_photons_beg=False,keep_photons_end=False,keep_hits=True,keep_flat_hits=True,run_daq=False, max_steps=100, verbose=False):
+    def _simulate_batch(self,batch_events,keep_photons_beg=False,keep_photons_end=False,keep_hits=True,keep_flat_hits=True,run_daq=False, max_steps=100, use_weights=False, roulette_threshold=0.0, verbose=False):
         '''Assumes batch_events is a list of Event objects.
            
            Yields the fully formed events. Do not call directly.'''
@@ -97,9 +98,9 @@ class Simulation(object):
         batch_photons.evidx = np.repeat(np.arange(len(batch_events), dtype=np.uint32), counts)
         
         #This copy to gpu has a _lot_ of overhead, want 100k photons at least, hence batches
-        #Assume triangles, and weights are unimportant to copy to GPU
+        #Assume triangles, and weights are unimportant to copy to GPU unless weighted mode is enabled
         t_copy_start = timer()
-        gpu_photons = gpu.GPUPhotons(batch_photons,copy_triangles=False,copy_weights=False)
+        gpu_photons = gpu.GPUPhotons(batch_photons,copy_triangles=False,copy_weights=use_weights)
         t_copy_end = timer()
         if verbose:
             print('GPU copy took %0.2f s' % (t_copy_end-t_copy_start))
@@ -108,7 +109,11 @@ class Simulation(object):
         tracking = gpu_photons.propagate(self.gpu_geometry, self.rng_states,
                               nthreads_per_block=self.nthreads_per_block,
                               max_blocks=self.max_blocks,
-                              max_steps=max_steps,track=self.photon_tracking)
+                              max_steps=max_steps, use_weights=use_weights,
+                              track=self.photon_tracking,
+                              seed=self.seed, photon_id_offset=self._photon_id_offset,
+                              roulette_threshold=roulette_threshold)
+        self._photon_id_offset += len(batch_photons)
             
         t_prop_end = timer()
         if verbose:
@@ -169,6 +174,8 @@ class Simulation(object):
                         
             if has_channels and (keep_hits or keep_flat_hits):
                 ev_hits = batch_hits_sorted[ev_starts[i]:ev_ends[i]]
+                if len(ev_hits) > 0:
+                    ev_hits.index = (ev_hits.index - np.int32(start_photon)).astype(np.int32)
                 if keep_hits:
                     if len(ev_hits) > 0:
                         ch_order = np.argsort(ev_hits.channel, kind='mergesort')
@@ -200,7 +207,7 @@ class Simulation(object):
 
     def simulate(self, iterable, keep_photons_beg=False, keep_photons_end=False,
                  keep_hits=True, keep_flat_hits=True, run_daq=False, max_steps=1000,
-                 photons_per_batch=1000000):
+                 photons_per_batch=1000000, use_weights=False, roulette_threshold=0.0):
         iterable = self._prepare_events(iterable)
 
         nphotons = 0
@@ -220,7 +227,9 @@ class Simulation(object):
                                                 keep_photons_end=keep_photons_end,
                                                 keep_hits=keep_hits,
                                                 keep_flat_hits=keep_flat_hits,
-                                                run_daq=run_daq, max_steps=max_steps)
+                                                run_daq=run_daq, max_steps=max_steps,
+                                                use_weights=use_weights,
+                                                roulette_threshold=roulette_threshold)
                 nphotons = 0
                 batch_events = []
                 
@@ -230,7 +239,9 @@ class Simulation(object):
                                             keep_photons_end=keep_photons_end,
                                             keep_hits=keep_hits,
                                             keep_flat_hits=keep_flat_hits,
-                                            run_daq=run_daq, max_steps=max_steps)
+                                            run_daq=run_daq, max_steps=max_steps,
+                                            use_weights=use_weights,
+                                            roulette_threshold=roulette_threshold)
 
     def create_pdf(self, iterable, tbins, trange, qbins, qrange, nreps=1):
         """Returns tuple: 1D array of channel hit counts, 3D array of
