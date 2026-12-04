@@ -240,3 +240,141 @@ def mapped_zeros_like(other, write_combined=False):
     '''See mapped_alloc()'''
     return mapped_alloc(cuda.pagelocked_zeros, other.shape, other.dtype,
                         write_combined)
+
+
+def is_cuda_array(obj):
+    '''Return True if ``obj`` is a PyCUDA GPUArray or exposes ``__cuda_array_interface__``.'''
+    return isinstance(obj, ga.GPUArray) or hasattr(obj, '__cuda_array_interface__')
+
+
+def _is_c_contiguous(shape, strides, itemsize):
+    '''Return True if ``strides`` represent a C-contiguous layout for ``shape``.'''
+    if strides is None:
+        return True
+    expected = []
+    stride = int(itemsize)
+    for extent in reversed(shape):
+        expected.insert(0, stride)
+        stride *= max(1, int(extent))
+    for extent, actual, exp in zip(shape, strides, expected):
+        if int(extent) > 1 and int(actual) != exp:
+            return False
+    return True
+
+
+def as_gpuarray(obj, dtype=None, shape=None, allow_int_reinterpret=True):
+    '''Wrap any ``__cuda_array_interface__`` object (PyCUDA, CuPy, PyTorch,
+    Numba, etc.) as a PyCUDA :class:`GPUArray` without any host round-trip.
+
+    Returns a zero-copy view whenever the source buffer is C-contiguous and
+    has a compatible dtype/layout (including viewing ``(N, 3) float32`` as
+    ``(N,) float3`` and reinterpreting 32-bit signed/unsigned integers when
+    ``allow_int_reinterpret=True``). If a dtype conversion is required (e.g.
+    ``float64`` -> ``float32``), the cast is performed on the GPU.
+
+    Raises ``TypeError`` if ``obj`` does not reside on a CUDA device, or
+    ``ValueError`` if the device array is non-contiguous or has incompatible
+    shape/size.
+    '''
+    if isinstance(obj, ga.GPUArray):
+        if not obj.flags.c_contiguous and obj.size > 1:
+            raise ValueError('non-contiguous GPUArray is not supported')
+        src_shape = obj.shape
+        src_dtype = obj.dtype
+        ptr = int(obj.gpudata) if obj.gpudata is not None else 0
+        owner = obj
+    else:
+        iface = getattr(obj, '__cuda_array_interface__', None)
+        if iface is None:
+            raise TypeError('object does not expose __cuda_array_interface__')
+        src_shape = tuple(int(s) for s in iface['shape'])
+        src_dtype = np.dtype(iface['typestr'])
+        strides = iface.get('strides', None)
+        if not _is_c_contiguous(src_shape, strides, src_dtype.itemsize):
+            raise ValueError('non-contiguous CUDA array is not supported')
+        ptr = int(iface['data'][0])
+        owner = obj
+
+    src_size = int(np.prod(src_shape)) if src_shape else 1
+    target_dtype = src_dtype if dtype is None else np.dtype(dtype)
+
+    # Handle zero-size arrays cleanly without dereferencing null pointers.
+    if src_size == 0:
+        if shape is not None:
+            out_shape = tuple(int(s) for s in shape)
+        elif target_dtype == ga.vec.float3 and len(src_shape) == 2 and src_shape[1] == 3:
+            out_shape = (0,)
+        else:
+            out_shape = src_shape
+        return ga.empty(shape=out_shape, dtype=target_dtype)
+
+    # Special case: viewing (N, 3) float32 (or float64 -> cast) as (N,) float3
+    if target_dtype == ga.vec.float3:
+        if src_dtype == ga.vec.float3 or (src_dtype.kind == 'V' and src_dtype.itemsize == 12):
+            out_shape = (src_size,) if shape is None else tuple(int(s) for s in shape)
+            if int(np.prod(out_shape)) != src_size:
+                raise ValueError('cannot reshape CUDA array of size %d into shape %s' % (src_size, out_shape))
+            if isinstance(obj, ga.GPUArray) and obj.dtype == ga.vec.float3 and obj.shape == out_shape:
+                return obj
+            return ga.GPUArray(shape=out_shape, dtype=ga.vec.float3, gpudata=ptr, base=owner)
+        if len(src_shape) == 2 and src_shape[1] == 3:
+            n = src_shape[0]
+            out_shape = (n,) if shape is None else tuple(int(s) for s in shape)
+            if int(np.prod(out_shape)) != n:
+                raise ValueError('cannot reshape CUDA array of %d vectors into shape %s' % (n, out_shape))
+            if src_dtype == np.float32:
+                return ga.GPUArray(shape=out_shape, dtype=ga.vec.float3, gpudata=ptr, base=owner)
+            # Cast on GPU to float32, then view as float3
+            raw = ga.GPUArray(shape=src_shape, dtype=src_dtype, gpudata=ptr, base=owner)
+            f32 = raw.astype(np.float32)
+            return ga.GPUArray(shape=out_shape, dtype=ga.vec.float3, gpudata=int(f32.gpudata), base=f32)
+        raise ValueError('expected (N, 3) float32 or (N,) float3 CUDA array, got shape=%s dtype=%s' % (src_shape, src_dtype))
+
+    out_shape = src_shape if shape is None else tuple(int(s) for s in shape)
+    if int(np.prod(out_shape)) != src_size:
+        raise ValueError('cannot reshape CUDA array of size %d into shape %s' % (src_size, out_shape))
+
+    same_dtype = (src_dtype == target_dtype)
+    reinterpret_int = (
+        allow_int_reinterpret
+        and src_dtype.kind in ('i', 'u')
+        and target_dtype.kind in ('i', 'u')
+        and src_dtype.itemsize == target_dtype.itemsize
+    )
+    if same_dtype or reinterpret_int:
+        if isinstance(obj, ga.GPUArray) and same_dtype and obj.shape == out_shape:
+            return obj
+        return ga.GPUArray(shape=out_shape, dtype=target_dtype, gpudata=ptr, base=owner)
+
+    raw = ga.GPUArray(shape=src_shape, dtype=src_dtype, gpudata=ptr, base=owner)
+    casted = raw.astype(target_dtype)
+    if casted.shape != out_shape:
+        casted = ga.GPUArray(shape=out_shape, dtype=target_dtype, gpudata=int(casted.gpudata), base=casted)
+    return casted
+
+
+class PinnedBuffer(object):
+    '''Reusable page-locked host byte buffer to avoid repeated ``cuMemHostAlloc``
+    overhead across pipelined batches.'''
+    def __init__(self, initial_bytes=0):
+        self._buf = None
+        self._capacity = 0
+        if initial_bytes > 0:
+            self.ensure(initial_bytes)
+
+    def ensure(self, nbytes):
+        nbytes = int(nbytes)
+        if nbytes > self._capacity:
+            # Grow geometrically to amortize allocations
+            new_cap = max(nbytes, self._capacity * 2, 4096)
+            self._buf = cuda.pagelocked_empty(new_cap, dtype=np.uint8)
+            self._capacity = new_cap
+        return self._buf
+
+    def view(self, shape, dtype, byte_offset=0):
+        dtype = np.dtype(dtype)
+        count = int(np.prod(shape)) if isinstance(shape, tuple) else int(shape)
+        nbytes = count * dtype.itemsize
+        end = int(byte_offset) + nbytes
+        self.ensure(end)
+        return self._buf[byte_offset:end].view(dtype).reshape(shape)

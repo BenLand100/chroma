@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+import sys
 import time
 import os
 import numpy as np
@@ -12,6 +13,32 @@ from chroma.tools import profile_if_possible
 import pycuda.driver as cuda
 
 from timeit import default_timer as timer
+
+
+def _is_photon_like(obj):
+    if isinstance(obj, (event.Photons, gpu.GPUPhotons)):
+        return True
+    return (hasattr(obj, 'pos') and hasattr(obj, 'dir')
+            and hasattr(obj, 'pol') and hasattr(obj, 'wavelengths'))
+
+
+def _photon_len(photons):
+    try:
+        return len(photons)
+    except TypeError:
+        pass
+    if getattr(photons, 'wavelengths', None) is not None:
+        return int(photons.wavelengths.shape[0])
+    return int(photons.pos.shape[0])
+
+
+class _PendingBatch(object):
+    def __init__(self, events, bounds, gpu_photons, prop_done, total_photons):
+        self.events = events
+        self.bounds = bounds
+        self.gpu_photons = gpu_photons
+        self.prop_done = prop_done
+        self.total_photons = total_photons
 
 def pick_seed():
     """Returns a seed for a random number generator selected using
@@ -56,9 +83,26 @@ class Simulation(object):
         self._photon_id_offset = 0
 
         self.pdf_config = None
+        self._prop_stream = None
+        self._copy_stream = None
+        self._h2d_staging = None
+        self._d2h_staging = None
+        self._h2d_done = None
+        self._count_pinned = None
+        self._abort_pinned = None
+
+    def _ensure_pipeline_resources(self):
+        if self._prop_stream is None:
+            # CU_STREAM_NON_BLOCKING = 0x1 avoids implicit sync with stream 0
+            self._prop_stream = cuda.Stream(flags=1)
+            self._copy_stream = cuda.Stream(flags=1)
+            self._h2d_staging = gpu.PinnedBuffer()
+            self._d2h_staging = gpu.PinnedBuffer()
+            self._count_pinned = cuda.pagelocked_empty(1, dtype=np.uint32)
+            self._abort_pinned = cuda.pagelocked_empty(1, dtype=np.uint32)
 
     def _prepare_events(self, iterable):
-        if isinstance(iterable, event.Photons):
+        if _is_photon_like(iterable):
             return (event.Event(photons_beg=x) for x in [iterable])
         try:
             first_element, iterable = itertoolset.peek(iterable)
@@ -73,7 +117,7 @@ class Simulation(object):
                         'initialize Simulation(..., geant4_processes>0) with Geant4 installed.'
                     )
                 iterable = self.photon_generator.generate_events(iterable)
-        elif isinstance(first_element, event.Photons):
+        elif _is_photon_like(first_element):
             iterable = (event.Event(photons_beg=x) for x in iterable)
         elif isinstance(first_element, event.Vertex):
             if self.photon_generator is None:
@@ -92,15 +136,16 @@ class Simulation(object):
         
         t_start = timer()
         
-        counts = np.array([len(ev.photons_beg) for ev in batch_events], dtype=np.int64)
+        counts = np.array([_photon_len(ev.photons_beg) for ev in batch_events], dtype=np.int64)
         batch_bounds = np.concatenate(([0], np.cumsum(counts)))
-        batch_photons = event.Photons.join([ev.photons_beg for ev in batch_events])
-        batch_photons.evidx = np.repeat(np.arange(len(batch_events), dtype=np.uint32), counts)
+        total_photons = int(batch_bounds[-1])
         
         #This copy to gpu has a _lot_ of overhead, want 100k photons at least, hence batches
         #Assume triangles, and weights are unimportant to copy to GPU unless weighted mode is enabled
         t_copy_start = timer()
-        gpu_photons = gpu.GPUPhotons(batch_photons,copy_triangles=False,copy_weights=use_weights)
+        gpu_photons = gpu.GPUPhotons.from_batch(
+            [ev.photons_beg for ev in batch_events],
+            copy_triangles=False, copy_weights=use_weights)
         t_copy_end = timer()
         if verbose:
             print('GPU copy took %0.2f s' % (t_copy_end-t_copy_start))
@@ -113,7 +158,7 @@ class Simulation(object):
                               track=self.photon_tracking,
                               seed=self.seed, photon_id_offset=self._photon_id_offset,
                               roulette_threshold=roulette_threshold)
-        self._photon_id_offset += len(batch_photons)
+        self._photon_id_offset += total_photons
             
         t_prop_end = timer()
         if verbose:
@@ -205,35 +250,214 @@ class Simulation(object):
                     
             yield batch_ev
 
-    def simulate(self, iterable, keep_photons_beg=False, keep_photons_end=False,
-                 keep_hits=True, keep_flat_hits=True, run_daq=False, max_steps=1000,
-                 photons_per_batch=1000000, use_weights=False, roulette_threshold=0.0):
-        iterable = self._prepare_events(iterable)
-
+    def _batches(self, iterable, photons_per_batch):
         nphotons = 0
         batch_events = []
-        
         for ev in iterable:
-            
-            ev.nphotons = len(ev.photons_beg)
-            
+            ev.nphotons = _photon_len(ev.photons_beg)
             nphotons += ev.nphotons
             batch_events.append(ev)
-            
-            #FIXME need an alternate implementation to split an event that is too large
             if nphotons >= photons_per_batch:
-                yield from self._simulate_batch(batch_events,
-                                                keep_photons_beg=keep_photons_beg,
-                                                keep_photons_end=keep_photons_end,
-                                                keep_hits=keep_hits,
-                                                keep_flat_hits=keep_flat_hits,
-                                                run_daq=run_daq, max_steps=max_steps,
-                                                use_weights=use_weights,
-                                                roulette_threshold=roulette_threshold)
+                yield batch_events
                 nphotons = 0
                 batch_events = []
-                
-        if len(batch_events) != 0:
+        if batch_events:
+            yield batch_events
+
+    def _launch_batch_async(self, batch_events, keep_photons_beg=False,
+                            max_steps=100, use_weights=False,
+                            roulette_threshold=0.0):
+        '''Upload/gather and launch propagation for ``batch_events`` on
+        Stream A (``_prop_stream``) without blocking the host.'''
+        self._ensure_pipeline_resources()
+        prop_stream = self._prop_stream
+
+        counts = np.array([_photon_len(ev.photons_beg) for ev in batch_events], dtype=np.int64)
+        batch_bounds = np.concatenate(([0], np.cumsum(counts)))
+        total_photons = int(batch_bounds[-1])
+
+        sources = [ev.photons_beg for ev in batch_events]
+        has_gpu_inputs = any(
+            gpu.is_cuda_array(src.pos) for src, c in zip(sources, counts) if c > 0
+        )
+        if has_gpu_inputs:
+            # Ensure Stream A sees any caller GPU source generation queued on the default stream.
+            default_ready = cuda.Event(cuda.event_flags.DISABLE_TIMING)
+            default_ready.record()
+            prop_stream.wait_for_event(default_ready)
+        elif self._h2d_done is not None:
+            # Ensure Stream A finished reading _h2d_staging from the previous host batch.
+            self._h2d_done.synchronize()
+
+        gpu_photons = gpu.GPUPhotons.from_batch(
+            sources, copy_triangles=False, copy_weights=use_weights,
+            stream=prop_stream, host_staging=self._h2d_staging)
+
+        if not has_gpu_inputs and total_photons > 0:
+            h2d_done = cuda.Event(cuda.event_flags.DISABLE_TIMING)
+            h2d_done.record(prop_stream)
+            self._h2d_done = h2d_done
+
+        if not keep_photons_beg:
+            for ev in batch_events:
+                ev.photons_beg = None
+
+        gpu_photons.propagate(
+            self.gpu_geometry, self.rng_states,
+            nthreads_per_block=self.nthreads_per_block,
+            max_blocks=self.max_blocks,
+            max_steps=max_steps, use_weights=use_weights,
+            track=False, seed=self.seed,
+            photon_id_offset=self._photon_id_offset,
+            roulette_threshold=roulette_threshold,
+            persistent=True, stream=prop_stream, check_abort=False)
+        self._photon_id_offset += total_photons
+
+        prop_done = cuda.Event(cuda.event_flags.DISABLE_TIMING)
+        prop_done.record(prop_stream)
+        return _PendingBatch(batch_events, batch_bounds, gpu_photons, prop_done, total_photons)
+
+    def _drain_batch_async(self, pending, keep_photons_end=False,
+                           keep_hits=True, keep_flat_hits=True):
+        '''Compact hits and copy requested outputs for ``pending`` on Stream B
+        (``_copy_stream``) using pinned host memory, overlapping with the next
+        batch propagating on Stream A, then yield the completed events.'''
+        copy_stream = self._copy_stream
+        copy_stream.wait_for_event(pending.prop_done)
+
+        has_channels = hasattr(self.detector, 'num_channels')
+        want_hits = has_channels and (keep_hits or keep_flat_hits)
+        gpu_photons = pending.gpu_photons
+
+        check_abort = (
+            pending.total_photons > 0
+            and getattr(gpu_photons, '_persistent_counters', None) is not None
+        )
+        if check_abort:
+            cuda.memcpy_dtoh_async(
+                self._abort_pinned,
+                int(gpu_photons._persistent_counters[1:2].gpudata),
+                copy_stream)
+
+        byte_offset = 0
+        hits_views = None
+        hit_gpu_refs = ()
+        if want_hits:
+            hits_views, hit_gpu_refs, byte_offset = gpu_photons.queue_flat_hits_async(
+                self.gpu_geometry, copy_stream, self._d2h_staging,
+                self._count_pinned,
+                nthreads_per_block=self.nthreads_per_block,
+                max_blocks=self.max_blocks,
+                byte_offset=byte_offset)
+
+        end_views = None
+        if keep_photons_end:
+            end_views, byte_offset = gpu_photons.queue_get_async(
+                copy_stream, self._d2h_staging, byte_offset=byte_offset)
+
+        copy_done = cuda.Event(cuda.event_flags.DISABLE_TIMING)
+        copy_done.record(copy_stream)
+        copy_done.synchronize()
+
+        if check_abort and self._abort_pinned[0]:
+            print("WARNING: ABORTED PHOTONS", file=sys.stderr)
+
+        batch_photons_end = None
+        if keep_photons_end:
+            batch_photons_end = gpu.GPUPhotons.unpack_photons_views(end_views)
+
+        if want_hits:
+            if hits_views is not None:
+                batch_hits = gpu.GPUPhotons.unpack_photons_views(hits_views)
+            else:
+                batch_hits = event.Photons()
+            if len(batch_hits) > 0:
+                ev_order = np.argsort(batch_hits.evidx, kind='mergesort')
+                batch_hits_sorted = batch_hits[ev_order]
+                ev_starts = np.searchsorted(
+                    batch_hits_sorted.evidx,
+                    np.arange(len(pending.events), dtype=np.uint32), side='left')
+                ev_ends = np.searchsorted(
+                    batch_hits_sorted.evidx,
+                    np.arange(len(pending.events), dtype=np.uint32), side='right')
+            else:
+                batch_hits_sorted = batch_hits
+                ev_starts = np.zeros(len(pending.events), dtype=np.int64)
+                ev_ends = np.zeros(len(pending.events), dtype=np.int64)
+
+        # Release GPU buffers immediately now that D2H copies are complete.
+        del hit_gpu_refs
+        pending.gpu_photons = None
+
+        batch_bounds = pending.bounds
+        for i, (batch_ev, (start_photon, end_photon)) in enumerate(
+                zip(pending.events, zip(batch_bounds[:-1], batch_bounds[1:]))):
+            if keep_photons_end:
+                batch_ev.photons_end = batch_photons_end[start_photon:end_photon]
+            if want_hits:
+                ev_hits = batch_hits_sorted[ev_starts[i]:ev_ends[i]]
+                if len(ev_hits) > 0:
+                    ev_hits.index = (ev_hits.index - np.int32(start_photon)).astype(np.int32)
+                if keep_hits:
+                    if len(ev_hits) > 0:
+                        ch_order = np.argsort(ev_hits.channel, kind='mergesort')
+                        ch_sorted = ev_hits[ch_order]
+                        uniq_ch, ch_idx = np.unique(ch_sorted.channel, return_index=True)
+                        ch_ends = np.append(ch_idx[1:], len(ch_sorted))
+                        batch_ev.hits = {
+                            int(chan): ch_sorted[s:e]
+                            for chan, s, e in zip(uniq_ch, ch_idx, ch_ends)
+                        }
+                    else:
+                        batch_ev.hits = {}
+                if keep_flat_hits:
+                    batch_ev.flat_hits = ev_hits
+            yield batch_ev
+
+    def _simulate_pipelined(self, batches, keep_photons_beg=False,
+                            keep_photons_end=False, keep_hits=True,
+                            keep_flat_hits=True, max_steps=1000,
+                            use_weights=False, roulette_threshold=0.0):
+        previous = None
+        for batch_events in batches:
+            current = self._launch_batch_async(
+                batch_events, keep_photons_beg=keep_photons_beg,
+                max_steps=max_steps, use_weights=use_weights,
+                roulette_threshold=roulette_threshold)
+            if previous is not None:
+                yield from self._drain_batch_async(
+                    previous, keep_photons_end=keep_photons_end,
+                    keep_hits=keep_hits, keep_flat_hits=keep_flat_hits)
+            previous = current
+        if previous is not None:
+            yield from self._drain_batch_async(
+                previous, keep_photons_end=keep_photons_end,
+                keep_hits=keep_hits, keep_flat_hits=keep_flat_hits)
+
+    def simulate(self, iterable, keep_photons_beg=False, keep_photons_end=False,
+                 keep_hits=True, keep_flat_hits=True, run_daq=False, max_steps=1000,
+                 photons_per_batch=1000000, use_weights=False, roulette_threshold=0.0,
+                 pipeline=True):
+        iterable = self._prepare_events(iterable)
+        batches = self._batches(iterable, photons_per_batch)
+
+        can_pipeline = (
+            pipeline
+            and not self.photon_tracking
+            and not run_daq
+            and self.nthreads_per_block >= 32
+            and (self.nthreads_per_block % 32 == 0)
+        )
+        if can_pipeline:
+            yield from self._simulate_pipelined(
+                batches, keep_photons_beg=keep_photons_beg,
+                keep_photons_end=keep_photons_end,
+                keep_hits=keep_hits, keep_flat_hits=keep_flat_hits,
+                max_steps=max_steps, use_weights=use_weights,
+                roulette_threshold=roulette_threshold)
+            return
+
+        for batch_events in batches:
             yield from self._simulate_batch(batch_events,
                                             keep_photons_beg=keep_photons_beg,
                                             keep_photons_end=keep_photons_end,
@@ -388,6 +612,13 @@ class Simulation(object):
 
     def close(self):
         if getattr(self, 'context', None) is not None:
+            self._h2d_done = None
+            self._h2d_staging = None
+            self._d2h_staging = None
+            self._count_pinned = None
+            self._abort_pinned = None
+            self._prop_stream = None
+            self._copy_stream = None
             ctx = self.context
             self.context = None
             try:
