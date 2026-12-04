@@ -70,7 +70,7 @@ class Vertex(object):
     __repr__ = __str__
 
 class Photons(object):
-    def __init__(self, pos=np.empty((0,3)), dir=np.empty((0,3)), pol=np.empty((0,3)), wavelengths=np.empty((0)), t=None, last_hit_triangles=None, flags=None, weights=None, evidx=None, channel=None):
+    def __init__(self, pos=None, dir=None, pol=None, wavelengths=None, t=None, last_hit_triangles=None, flags=None, weights=None, evidx=None, channel=None):
         '''Create a new list of n photons.
 
             pos: numpy.ndarray(dtype=numpy.float32, shape=(n,3))
@@ -103,45 +103,48 @@ class Photons(object):
            evidx: numpy.ndarray(dtype=numpy.uint32, shape=n)
                Index of the event in a GPU batch
         '''
-        self.pos = np.asarray(pos, dtype=np.float32)
-        self.dir = np.asarray(dir, dtype=np.float32)
-        self.pol = np.asarray(pol, dtype=np.float32)
-        self.wavelengths = np.asarray(wavelengths, dtype=np.float32)
+        self.pos = np.empty((0, 3), dtype=np.float32) if pos is None else np.asarray(pos, dtype=np.float32)
+        n = len(self.pos)
+        self.dir = np.empty((n, 3), dtype=np.float32) if dir is None else np.asarray(dir, dtype=np.float32)
+        self.pol = np.empty((n, 3), dtype=np.float32) if pol is None else np.asarray(pol, dtype=np.float32)
+        self.wavelengths = np.empty(n, dtype=np.float32) if wavelengths is None else np.asarray(wavelengths, dtype=np.float32)
 
         if t is None:
-            self.t = np.zeros(len(pos), dtype=np.float32)
+            self.t = np.zeros(n, dtype=np.float32)
         else:
             self.t = np.asarray(t, dtype=np.float32)
 
         if last_hit_triangles is None:
-            self.last_hit_triangles = np.empty(len(pos), dtype=np.int32)
-            self.last_hit_triangles.fill(-1)
+            self.last_hit_triangles = np.full(n, -1, dtype=np.int32)
         else:
             self.last_hit_triangles = np.asarray(last_hit_triangles,
                                                  dtype=np.int32)
 
         if flags is None:
-            self.flags = np.zeros(len(pos), dtype=np.uint32)
+            self.flags = np.zeros(n, dtype=np.uint32)
         else:
             self.flags = np.asarray(flags, dtype=np.uint32)
 
         if weights is None:
-            self.weights = np.ones(len(pos), dtype=np.float32)
+            self.weights = np.ones(n, dtype=np.float32)
         else:
             self.weights = np.asarray(weights, dtype=np.float32)
             
         if evidx is None:
-            self.evidx = np.zeros(len(pos), dtype=np.uint32)
+            self.evidx = np.zeros(n, dtype=np.uint32)
         else:
             self.evidx = np.asarray(evidx, dtype=np.uint32)
             
         if channel is None:
-            self.channel = np.zeros(len(pos), dtype=np.uint32)
+            self.channel = np.zeros(n, dtype=np.uint32)
         else:
             self.channel = np.asarray(channel, dtype=np.uint32)
-            
-    def join(photon_list,concatenate=True):
+
+    @staticmethod
+    def join(photon_list, concatenate=True):
         '''Concatenates many photon objects together efficiently'''
+        if len(photon_list) == 0:
+            return Photons()
         if concatenate: #internally lists
             pos = np.concatenate([p.pos for p in photon_list])
             dir = np.concatenate([p.dir for p in photon_list])
@@ -211,6 +214,11 @@ class Photons(object):
     __repr__ = __str__
 
     def __getitem__(self, key):
+        if isinstance(key, (int, np.integer)):
+            idx = int(key)
+            if idx < 0:
+                idx += len(self.pos)
+            key = slice(idx, idx + 1)
         return Photons(self.pos[key], self.dir[key], self.pol[key],
                        self.wavelengths[key], self.t[key],
                        self.last_hit_triangles[key], self.flags[key],
@@ -300,6 +308,7 @@ class Event(object):
         else:
             self.vertices = []
         
+        self._primary_vertex = None
         self.photons_beg = photons_beg
         self.photons_end = photons_end
         self.photon_tracks = photon_tracks
@@ -307,3 +316,13 @@ class Event(object):
         self.hits = hits
         self.flat_hits = flat_hits
         self.channels = channels
+
+    @property
+    def primary_vertex(self):
+        if self._primary_vertex is not None:
+            return self._primary_vertex
+        return self.vertices[0] if self.vertices else None
+
+    @primary_vertex.setter
+    def primary_vertex(self, value):
+        self._primary_vertex = value

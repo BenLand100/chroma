@@ -24,7 +24,7 @@ class ChromaServer(object):
 
         # set up simulation
         self.detector = detector
-        self.sim = Simulation(self.detector)
+        self.sim = Simulation(self.detector, geant4_processes=0)
 
     def serve_forever(self):
         '''Listen for photons, propagate them, and return the final states.'''

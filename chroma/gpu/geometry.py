@@ -15,19 +15,19 @@ class GPUGeometry(object):
         if wavelengths is None:
             wavelengths = standard_wavelengths
 
-        try:
-            wavelength_step = np.unique(np.diff(wavelengths)).item()
-        except ValueError:
+        w_diffs = np.diff(np.asarray(wavelengths, dtype=np.float64))
+        if len(w_diffs) == 0 or not np.allclose(w_diffs, w_diffs[0], rtol=1e-4, atol=1e-5):
             raise ValueError('wavelengths must be equally spaced apart.')
+        wavelength_step = float(wavelengths[-1] - wavelengths[0]) / (len(wavelengths) - 1)
             
         if times is None:
             time_step = 0.05
             times = np.arange(0,1000,time_step)
         else:
-            try:
-                time_step = np.unique(np.diff(times)).item()
-            except ValueError:
+            t_diffs = np.diff(np.asarray(times, dtype=np.float64))
+            if len(t_diffs) == 0 or not np.allclose(t_diffs, t_diffs[0], rtol=1e-4, atol=1e-5):
                 raise ValueError('times must be equally spaced apart.')
+            time_step = float(times[-1] - times[0]) / (len(times) - 1)
 
         geometry_source = get_cu_source('geometry_types.h')
         material_struct_size = characterize.sizeof('Material', geometry_source)
@@ -200,9 +200,15 @@ class GPUGeometry(object):
         self.world_origin = ga.vec.make_float3(*geometry.bvh.world_coords.world_origin)
         self.world_scale = np.float32(geometry.bvh.world_coords.world_scale)
 
-        material_codes = (((geometry.material1_index & 0xff) << 24) |
-                          ((geometry.material2_index & 0xff) << 16) |
-                          ((geometry.surface_index & 0xff) << 8)).astype(np.uint32)
+        if len(geometry.unique_materials) > 256:
+            raise ValueError('Chroma supports at most 256 unique materials (got %d).' % len(geometry.unique_materials))
+        if len(geometry.unique_surfaces) > 255:
+            raise ValueError('Chroma supports at most 255 unique surfaces (got %d).' % len(geometry.unique_surfaces))
+
+        m1 = geometry.material1_index.astype(np.uint32) & np.uint32(0xff)
+        m2 = geometry.material2_index.astype(np.uint32) & np.uint32(0xff)
+        sidx = np.where(geometry.surface_index < 0, np.uint32(0xff), geometry.surface_index.astype(np.uint32) & np.uint32(0xff))
+        material_codes = (m1 << np.uint32(24)) | (m2 << np.uint32(16)) | (sidx << np.uint32(8))
         self.material_codes = ga.to_gpu(material_codes)
         colors = geometry.colors.astype(np.uint32)
         self.colors = ga.to_gpu(colors)

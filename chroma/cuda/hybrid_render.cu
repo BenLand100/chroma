@@ -9,11 +9,10 @@
 #include "geometry.h"
 #include "photon.h"
 
-__device__ void
+__device__ __forceinline__ void
 fAtomicAdd(float *addr, float data)
 {
-    while (data)
-	data = atomicExch(addr, data+atomicExch(addr, 0.0f));
+    atomicAdd(addr, data);
 }
 
 __device__ void
@@ -105,10 +104,12 @@ update_xyz_lookup(int nthreads, int total_threads, int offset, float3 position,
     p.position = position;
     p.direction = direction;
     p.wavelength = wavelength;
-    p.polarization = uniform_sphere(&rng);
+    p.polarization = random_polarization(p.direction, rng);
     p.last_hit_triangle = -1;
-    p.time = 0;
+    p.time = 0.0f;
     p.history = 0;
+    p.weight = 1.0f;
+    p.evidx = 0;
 
     State s;
     to_diffuse(p, s, g, rng, max_steps);
@@ -148,10 +149,12 @@ update_xyz_image(int nthreads, curandState *rng_states, float3 *positions,
     p.direction = directions[id];
     p.direction /= norm(p.direction);
     p.wavelength = wavelength;
-    p.polarization = uniform_sphere(&rng);
+    p.polarization = random_polarization(p.direction, rng);
     p.last_hit_triangle = -1;
-    p.time = 0;
+    p.time = 0.0f;
     p.history = 0;
+    p.weight = 1.0f;
+    p.evidx = 0;
 
     State s;
     to_diffuse(p, s, g, rng, max_steps);

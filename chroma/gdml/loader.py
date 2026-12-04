@@ -228,7 +228,7 @@ class GDMLLoader:
             v, pos, rot, parent_material_ref = q.pop()
             for child, c_pos, c_rot in zip(v.children, v.child_pos, v.child_rot):
                 c_pos = self.get_vals(c_pos) if c_pos is not None else np.zeros(3)
-                c_rot = self.get_vals(c_rot) if c_rot is not None else np.identity(3)
+                c_rot = self.get_vals(c_rot) if c_rot is not None else np.zeros(3)
                 c_pos = (rot @ c_pos) + pos
                 x_rot = make_rotation_matrix(c_rot[0], [1, 0, 0])
                 y_rot = make_rotation_matrix(c_rot[1], [0, 1, 0])
@@ -245,6 +245,9 @@ class GDMLLoader:
             else:
                 gmsh.clear()
                 obj = self.get_mesh(v.solid_ref)
+                if obj is None:
+                    self.mesh_cache[v.solid_ref] = None
+                    continue
                 gmsh.model.occ.synchronize()
                 gmsh.model.mesh.generate(2)
                 for _ in range(self.refinement_order):

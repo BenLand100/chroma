@@ -36,6 +36,7 @@ struct State
     float3 surface_normal;
 
     float refractive_index1, refractive_index2;
+    float group_velocity1;
     float absorption_length;
     float scattering_length;
     float reemission_prob;
@@ -65,13 +66,17 @@ enum
 
 enum { BREAK, CONTINUE, PASS }; // return value from propagate_to_boundary
 
-__device__ int
-convert(int c)
+__device__ float3
+random_polarization(const float3 &dir, curandState &rng)
 {
-    if (c & 0x80)
-        return (0xFFFFFF00 | c);
-    else
-        return c;
+    float3 ref = (fabsf(dir.z) < 0.9f) ? make_float3(0.0f, 0.0f, 1.0f)
+                                       : make_float3(1.0f, 0.0f, 0.0f);
+    float3 u = normalize(cross(ref, dir));
+    float3 v = cross(dir, u);
+    float phi = uniform(&rng, 0.0f, 2.0f * PI);
+    float sin_phi, cos_phi;
+    sincosf(phi, &sin_phi, &cos_phi);
+    return normalize(cos_phi * u + sin_phi * v);
 }
 
 __device__ float
@@ -96,9 +101,10 @@ fill_state(State &s, Photon &p, Geometry *g)
 
     unsigned int material_code = g->material_codes[p.last_hit_triangle];
 
-    int inner_material_index = convert(0xFF & (material_code >> 24));
-    int outer_material_index = convert(0xFF & (material_code >> 16));
-    s.surface_index = convert(0xFF & (material_code >> 8));
+    int inner_material_index = (int)(0xFF & (material_code >> 24));
+    int outer_material_index = (int)(0xFF & (material_code >> 16));
+    unsigned int surface_byte = 0xFF & (material_code >> 8);
+    s.surface_index = (surface_byte == 0xFF) ? -1 : (int)surface_byte;
 
     float3 v01 = t.v1 - t.v0;
     float3 v12 = t.v2 - t.v1;
@@ -126,6 +132,12 @@ fill_state(State &s, Photon &p, Geometry *g)
                                           material1->refractive_index);
     s.refractive_index2 = interp_property(material2, p.wavelength,
                                           material2->refractive_index);
+    float dn_dlambda = interp_property_deriv(material1, p.wavelength,
+                                             material1->refractive_index);
+    float n_group = s.refractive_index1 - p.wavelength * dn_dlambda;
+    if (n_group <= 0.0f)
+        n_group = s.refractive_index1;
+    s.group_velocity1 = SPEED_OF_LIGHT / n_group;
     s.absorption_length = interp_property(material1, p.wavelength,
                                           material1->absorption_length);
     s.scattering_length = interp_property(material1, p.wavelength,
@@ -143,7 +155,7 @@ pick_new_direction(float3 axis, float theta, float phi)
     float cos_phi, sin_phi;
     sincosf(phi, &sin_phi, &cos_phi);
         
-    float sin_axis_theta = sqrt(1.0f - axis.z*axis.z);
+    float sin_axis_theta = sqrtf(fmaxf(0.0f, 1.0f - axis.z*axis.z));
     float cos_axis_phi, sin_axis_phi;
         
     if (isnan(sin_axis_theta) || sin_axis_theta < 0.00001f) {
@@ -198,21 +210,19 @@ int propagate_to_boundary(Photon &p, State &s, curandState &rng,
     float scattering_distance = -s.scattering_length*logf(curand_uniform(&rng));
 
     if (use_weights && p.weight > WEIGHT_LOWER_THRESHOLD) // Prevent absorption
-        absorption_distance = 1e30;
+        absorption_distance = 1e30f;
     else
         use_weights = false;
 
     if (scatter_first == 1) {
-        // Force scatter
+        // Force scatter via exact truncated exponential
         float scatter_prob = 1.0f - expf(-s.distance_to_boundary/s.scattering_length);
 
         if (scatter_prob > WEIGHT_LOWER_THRESHOLD) {
-            int i=0;
-            const int max_i = 1000;
-            while (i < max_i && scattering_distance > s.distance_to_boundary) {
-                scattering_distance = -s.scattering_length*logf(curand_uniform(&rng));
-                i++;
-            }
+            float u = curand_uniform(&rng);
+            scattering_distance = -s.scattering_length * logf(fmaxf(1e-30f, 1.0f - u * scatter_prob));
+            if (scattering_distance > s.distance_to_boundary)
+                scattering_distance = s.distance_to_boundary;
             p.weight *= scatter_prob;
         }
 
@@ -221,19 +231,14 @@ int propagate_to_boundary(Photon &p, State &s, curandState &rng,
         float no_scatter_prob = expf(-s.distance_to_boundary/s.scattering_length);
 
         if (no_scatter_prob > WEIGHT_LOWER_THRESHOLD) {
-            int i=0;
-            const int max_i = 1000;
-            while (i < max_i && scattering_distance <= s.distance_to_boundary) {
-                scattering_distance = -s.scattering_length*logf(curand_uniform(&rng));
-                i++;
-            }
+            scattering_distance = CHROMA_INFINITY;
             p.weight *= no_scatter_prob;
         }
     }
 
     if (absorption_distance <= scattering_distance) {
         if (absorption_distance <= s.distance_to_boundary) {
-            p.time += absorption_distance/(SPEED_OF_LIGHT/s.refractive_index1);
+            p.time += absorption_distance/s.group_velocity1;
             p.position += absorption_distance*p.direction;
             
             if (s.material1->num_comp == 0) {
@@ -263,8 +268,7 @@ int propagate_to_boundary(Photon &p, State &s, curandState &rng,
                                           s.material1->time_step,
                                           s.material1->comp_reemission_time_cdf[comp]);
                 p.direction = uniform_sphere(&rng);
-                p.polarization = cross(uniform_sphere(&rng), p.direction);
-                p.polarization /= norm(p.polarization);
+                p.polarization = random_polarization(p.direction, rng);
                 p.last_hit_triangle = -1;
                 p.history |= BULK_REEMIT;
                 return CONTINUE;
@@ -283,7 +287,7 @@ int propagate_to_boundary(Photon &p, State &s, curandState &rng,
             if (use_weights)
                 p.weight *= expf(-scattering_distance/s.absorption_length);
 
-            p.time += scattering_distance/(SPEED_OF_LIGHT/s.refractive_index1);
+            p.time += scattering_distance/s.group_velocity1;
             p.position += scattering_distance*p.direction;
 
             rayleigh_scatter(p, rng);
@@ -301,7 +305,7 @@ int propagate_to_boundary(Photon &p, State &s, curandState &rng,
         p.weight *= expf(-s.distance_to_boundary/s.absorption_length);
 
     p.position += s.distance_to_boundary*p.direction;
-    p.time += s.distance_to_boundary/(SPEED_OF_LIGHT/s.refractive_index1);
+    p.time += s.distance_to_boundary/s.group_velocity1;
 
     return PASS;
 
@@ -310,60 +314,67 @@ int propagate_to_boundary(Photon &p, State &s, curandState &rng,
 __noinline__ __device__ void
 propagate_at_boundary(Photon &p, State &s, curandState &rng)
 {
-    float incident_angle = get_theta(s.surface_normal,-p.direction);
-    float refracted_angle = asinf(sinf(incident_angle)*s.refractive_index1/s.refractive_index2);
+    float n1 = s.refractive_index1;
+    float n2 = s.refractive_index2;
+    float cos_i = fmaxf(0.0f, fminf(1.0f, dot(s.surface_normal, -p.direction)));
 
-    float3 incident_plane_normal = cross(p.direction, s.surface_normal);
-    float incident_plane_normal_length = norm(incident_plane_normal);
+    if (n1 == n2) {
+        // Virtual boundary: transmit with exact unchanged direction and polarization
+        return;
+    }
 
-    // Photons at normal incidence do not have a unique plane of incidence,
-    // so we have to pick the plane normal to be the polarization vector
-    // to get the correct logic below
-    if (incident_plane_normal_length < 1e-6f)
-        incident_plane_normal = p.polarization;
+    float eta = n1 / n2;
+    float sin2_i = fmaxf(0.0f, 1.0f - cos_i * cos_i);
+    float sin2_t = eta * eta * sin2_i;
+
+    // Total internal reflection
+    if (sin2_t >= 1.0f) {
+        p.direction = normalize(p.direction + 2.0f * cos_i * s.surface_normal);
+        p.polarization = normalize(p.polarization - 2.0f * dot(p.polarization, s.surface_normal) * s.surface_normal);
+        p.history |= REFLECT_SPECULAR;
+        return;
+    }
+
+    float cos_t = sqrtf(1.0f - sin2_t);
+
+    // Orthonormal s/p basis for the plane of incidence
+    float3 s_vec = cross(p.direction, s.surface_normal);
+    float s_len = norm(s_vec);
+    if (s_len < 1e-6f)
+        s_vec = p.polarization;
     else
-        incident_plane_normal /= incident_plane_normal_length;
+        s_vec /= s_len;
+    float3 p_in = normalize(cross(s_vec, p.direction));
 
-    float normal_coefficient = dot(p.polarization, incident_plane_normal);
-    float normal_probability = normal_coefficient*normal_coefficient;
+    float E_s = dot(p.polarization, s_vec);
+    float E_p = dot(p.polarization, p_in);
 
-    float reflection_coefficient;
-    if (curand_uniform(&rng) < normal_probability) {
-        // photon polarization normal to plane of incidence
-        if (incident_angle < 1e-6f)
-            reflection_coefficient = (s.refractive_index1 - s.refractive_index2) / (s.refractive_index1 + s.refractive_index2);
-        else
-            reflection_coefficient = -sinf(incident_angle-refracted_angle)/sinf(incident_angle+refracted_angle);
+    // Algebraic Fresnel amplitude coefficients
+    float denom_s = n1 * cos_i + n2 * cos_t;
+    float denom_p = n2 * cos_i + n1 * cos_t;
+    float rs = (denom_s > 0.0f) ? (n1 * cos_i - n2 * cos_t) / denom_s : -1.0f;
+    float rp = (denom_p > 0.0f) ? (n2 * cos_i - n1 * cos_t) / denom_p : 1.0f;
+    float ts = (denom_s > 0.0f) ? (2.0f * n1 * cos_i) / denom_s : 0.0f;
+    float tp = (denom_p > 0.0f) ? (2.0f * n1 * cos_i) / denom_p : 0.0f;
 
-        if ((curand_uniform(&rng) < reflection_coefficient*reflection_coefficient) || isnan(refracted_angle)) {
-            p.direction = rotate(s.surface_normal, incident_angle, incident_plane_normal);
-                        
-            p.history |= REFLECT_SPECULAR;
-        }
-        else {
-            p.direction = rotate(s.surface_normal, PI-refracted_angle, incident_plane_normal);
-        }
+    float R = E_s * E_s * rs * rs + E_p * E_p * rp * rp;
 
-        p.polarization = incident_plane_normal;
+    if (curand_uniform(&rng) < R) {
+        float3 d_refl = normalize(p.direction + 2.0f * cos_i * s.surface_normal);
+        float3 p_refl = normalize(cross(s_vec, d_refl));
+        float3 E_out = (rs * E_s) * s_vec + (rp * E_p) * p_refl;
+        float E_len = norm(E_out);
+        p.direction = d_refl;
+        p.polarization = (E_len > 0.0f) ? (E_out / E_len) : s_vec;
+        p.history |= REFLECT_SPECULAR;
     }
     else {
-        // photon polarization parallel to plane of incidence
-        if (incident_angle < 1e-6f)
-            reflection_coefficient = (s.refractive_index2 - s.refractive_index1) / (s.refractive_index1 + s.refractive_index2);
-        else
-            reflection_coefficient = tanf(incident_angle-refracted_angle)/tanf(incident_angle+refracted_angle);
-
-        if ((curand_uniform(&rng) < reflection_coefficient*reflection_coefficient) || isnan(refracted_angle)) {
-            p.direction = rotate(s.surface_normal, incident_angle, incident_plane_normal);
-                        
-            p.history |= REFLECT_SPECULAR;
-        }
-        else {
-            p.direction = rotate(s.surface_normal, PI-refracted_angle, incident_plane_normal);
-        }
-
-        p.polarization = cross(incident_plane_normal, p.direction);
-        p.polarization /= norm(p.polarization);
+        float3 d_trans = normalize(eta * p.direction + (eta * cos_i - cos_t) * s.surface_normal);
+        float3 p_trans = normalize(cross(s_vec, d_trans));
+        float3 E_out = (ts * E_s) * s_vec + (tp * E_p) * p_trans;
+        float E_len = norm(E_out);
+        p.direction = d_trans;
+        p.polarization = (E_len > 0.0f) ? (E_out / E_len) : s_vec;
     }
 
 } // propagate_at_boundary
@@ -371,11 +382,8 @@ propagate_at_boundary(Photon &p, State &s, curandState &rng)
 __device__ int
 propagate_at_specular_reflector(Photon &p, State &s)
 {
-    float incident_angle = get_theta(s.surface_normal, -p.direction);
-    float3 incident_plane_normal = cross(p.direction, s.surface_normal);
-    incident_plane_normal /= norm(incident_plane_normal);
-
-    p.direction = rotate(s.surface_normal, incident_angle, incident_plane_normal);
+    p.direction = normalize(p.direction - 2.0f * dot(p.direction, s.surface_normal) * s.surface_normal);
+    p.polarization = normalize(p.polarization - 2.0f * dot(p.polarization, s.surface_normal) * s.surface_normal);
 
     p.history |= REFLECT_SPECULAR;
 
@@ -385,18 +393,21 @@ propagate_at_specular_reflector(Photon &p, State &s)
 __device__ int
 propagate_at_diffuse_reflector(Photon &p, State &s, curandState &rng)
 {
-    float ndotv;
-    do {
-        p.direction = uniform_sphere(&rng);
-        ndotv = dot(p.direction, s.surface_normal);
-        if (ndotv < 0.0f) {
-            p.direction = -p.direction;
-            ndotv = -ndotv;
-        }
-    } while (! (curand_uniform(&rng) < ndotv) );
+    float3 n = s.surface_normal;
+    float3 ref = (fabsf(n.z) < 0.9f) ? make_float3(0.0f, 0.0f, 1.0f)
+                                     : make_float3(1.0f, 0.0f, 0.0f);
+    float3 u = normalize(cross(ref, n));
+    float3 v = cross(n, u);
 
-    p.polarization = cross(uniform_sphere(&rng), p.direction);
-    p.polarization /= norm(p.polarization);
+    float r2 = curand_uniform(&rng);
+    float cos_theta = sqrtf(r2);
+    float sin_theta = sqrtf(fmaxf(0.0f, 1.0f - r2));
+    float phi = uniform(&rng, 0.0f, 2.0f * PI);
+    float sin_phi, cos_phi;
+    sincosf(phi, &sin_phi, &cos_phi);
+
+    p.direction = normalize(sin_theta * (cos_phi * u + sin_phi * v) + cos_theta * n);
+    p.polarization = random_polarization(p.direction, rng);
 
     p.history |= REFLECT_DIFFUSE;
 
@@ -417,13 +428,11 @@ propagate_complex(Photon &p, State &s, curandState &rng, Surface* surface, bool 
     cuFloatComplex n2 = make_cuFloatComplex(n2_eta, n2_k);
     cuFloatComplex n3 = make_cuFloatComplex(s.refractive_index2, 0.0f);
 
-    float cos_t1 = dot(p.direction, s.surface_normal);
-    if (cos_t1 < 0.0f)
-        cos_t1 = -cos_t1;
+    float cos_t1 = fmaxf(0.0f, fminf(1.0f, fabsf(dot(p.direction, s.surface_normal))));
     float theta = acosf(cos_t1);
 
-    cuFloatComplex cos1 = make_cuFloatComplex(cosf(theta), 0.0f);
-    cuFloatComplex sin1 = make_cuFloatComplex(sinf(theta), 0.0f);
+    cuFloatComplex cos1 = make_cuFloatComplex(cos_t1, 0.0f);
+    cuFloatComplex sin1 = make_cuFloatComplex(sqrtf(fmaxf(0.0f, 1.0f - cos_t1 * cos_t1)), 0.0f);
 
     float e = 2.0f * PI * surface->thickness / p.wavelength;
     cuFloatComplex ratio13sin = cuCmulf(cuCmulf(cuCdivf(n1, n3), cuCdivf(n1, n3)), cuCmulf(sin1, sin1));
@@ -432,6 +441,7 @@ propagate_complex(Photon &p, State &s, curandState &rng, Surface* surface, bool 
     cuFloatComplex cos2 = cuCsqrtf(cuCsubf(make_cuFloatComplex(1.0f,0.0f), ratio12sin));
     float u = cuCrealf(cuCmulf(n2, cos2));
     float v = cuCimagf(cuCmulf(n2, cos2));
+    float film_atten = 2.0f * v * e;
 
     // s polarization
     cuFloatComplex s_n1c1 = cuCmulf(n1, cos1);
@@ -441,7 +451,7 @@ propagate_complex(Photon &p, State &s, curandState &rng, Surface* surface, bool 
     cuFloatComplex s_r23 = cuCdivf(cuCsubf(s_n2c2, s_n3c3), cuCaddf(s_n2c2, s_n3c3));
     cuFloatComplex s_t12 = cuCdivf(cuCmulf(make_cuFloatComplex(2.0f,0.0f), s_n1c1), cuCaddf(s_n1c1, s_n2c2));
     cuFloatComplex s_t23 = cuCdivf(cuCmulf(make_cuFloatComplex(2.0f,0.0f), s_n2c2), cuCaddf(s_n2c2, s_n3c3));
-    cuFloatComplex s_g = cuCdivf(s_n3c3, s_n1c1);
+    float s_g_re = (cos_t1 > 1e-6f) ? cuCrealf(cuCdivf(s_n3c3, s_n1c1)) : 0.0f;
 
     float s_abs_r12 = cuCabsf(s_r12);
     float s_abs_r23 = cuCabsf(s_r23);
@@ -449,19 +459,21 @@ propagate_complex(Photon &p, State &s, curandState &rng, Surface* surface, bool 
     float s_abs_t23 = cuCabsf(s_t23);
     float s_arg_r12 = cuCargf(s_r12);
     float s_arg_r23 = cuCargf(s_r23);
-    float s_exp1 = exp(2.0f * v * e);
 
-    float s_exp2 = 1.0f / s_exp1;
-    float s_denom = s_exp1 +
-                    s_abs_r12 * s_abs_r12 * s_abs_r23 * s_abs_r23 * s_exp2 +
-                    2.0f * s_abs_r12 * s_abs_r23 * cosf(s_arg_r23 + s_arg_r12 + 2.0f * u * e);
-
-    float s_r = s_abs_r12 * s_abs_r12 * s_exp1 + s_abs_r23 * s_abs_r23 * s_exp2 +
-                2.0f * s_abs_r12 * s_abs_r23 * cosf(s_arg_r23 - s_arg_r12 + 2.0f * u * e);
-    s_r /= s_denom;
-
-    float s_t = cuCrealf(s_g) * s_abs_t12 * s_abs_t12 * s_abs_t23 * s_abs_t23;
-    s_t /= s_denom;
+    float s_r, s_t;
+    if (film_atten > 80.0f) {
+        s_r = s_abs_r12 * s_abs_r12;
+        s_t = 0.0f;
+    } else {
+        float s_exp1 = expf(film_atten);
+        float s_exp2 = 1.0f / s_exp1;
+        float s_denom = s_exp1 +
+                        s_abs_r12 * s_abs_r12 * s_abs_r23 * s_abs_r23 * s_exp2 +
+                        2.0f * s_abs_r12 * s_abs_r23 * cosf(s_arg_r23 + s_arg_r12 + 2.0f * u * e);
+        s_r = (s_abs_r12 * s_abs_r12 * s_exp1 + s_abs_r23 * s_abs_r23 * s_exp2 +
+               2.0f * s_abs_r12 * s_abs_r23 * cosf(s_arg_r23 - s_arg_r12 + 2.0f * u * e)) / s_denom;
+        s_t = (s_g_re * s_abs_t12 * s_abs_t12 * s_abs_t23 * s_abs_t23) / s_denom;
+    }
 
     // p polarization
     cuFloatComplex p_n2c1 = cuCmulf(n2, cos1);
@@ -472,7 +484,7 @@ propagate_complex(Photon &p, State &s, curandState &rng, Surface* surface, bool 
     cuFloatComplex p_r23 = cuCdivf(cuCsubf(p_n3c2, p_n2c3), cuCaddf(p_n3c2, p_n2c3));
     cuFloatComplex p_t12 = cuCdivf(cuCmulf(cuCmulf(make_cuFloatComplex(2.0f,0.0f), n1), cos1), cuCaddf(p_n2c1, p_n1c2));
     cuFloatComplex p_t23 = cuCdivf(cuCmulf(cuCmulf(make_cuFloatComplex(2.0f,0.0f), n2), cos2), cuCaddf(p_n3c2, p_n2c3));
-    cuFloatComplex p_g = cuCdivf(cuCmulf(n3, cos3), cuCmulf(n1, cos1));
+    float p_g_re = (cos_t1 > 1e-6f) ? cuCrealf(cuCdivf(cuCmulf(n3, cos3), cuCmulf(n1, cos1))) : 0.0f;
 
     float p_abs_r12 = cuCabsf(p_r12);
     float p_abs_r23 = cuCabsf(p_r23);
@@ -480,23 +492,25 @@ propagate_complex(Photon &p, State &s, curandState &rng, Surface* surface, bool 
     float p_abs_t23 = cuCabsf(p_t23);
     float p_arg_r12 = cuCargf(p_r12);
     float p_arg_r23 = cuCargf(p_r23);
-    float p_exp1 = exp(2.0f * v * e);
 
-    float p_exp2 = 1.0f / p_exp1;
-    float p_denom = p_exp1 +
-                    p_abs_r12 * p_abs_r12 * p_abs_r23 * p_abs_r23 * p_exp2 +
-                    2.0f * p_abs_r12 * p_abs_r23 * cosf(p_arg_r23 + p_arg_r12 + 2.0f * u * e);
+    float p_r, p_t;
+    if (film_atten > 80.0f) {
+        p_r = p_abs_r12 * p_abs_r12;
+        p_t = 0.0f;
+    } else {
+        float p_exp1 = expf(film_atten);
+        float p_exp2 = 1.0f / p_exp1;
+        float p_denom = p_exp1 +
+                        p_abs_r12 * p_abs_r12 * p_abs_r23 * p_abs_r23 * p_exp2 +
+                        2.0f * p_abs_r12 * p_abs_r23 * cosf(p_arg_r23 + p_arg_r12 + 2.0f * u * e);
+        p_r = (p_abs_r12 * p_abs_r12 * p_exp1 + p_abs_r23 * p_abs_r23 * p_exp2 +
+               2.0f * p_abs_r12 * p_abs_r23 * cosf(p_arg_r23 - p_arg_r12 + 2.0f * u * e)) / p_denom;
+        p_t = (p_g_re * p_abs_t12 * p_abs_t12 * p_abs_t23 * p_abs_t23) / p_denom;
+    }
 
-    float p_r = p_abs_r12 * p_abs_r12 * p_exp1 + p_abs_r23 * p_abs_r23 * p_exp2 +
-                2.0f * p_abs_r12 * p_abs_r23 * cosf(p_arg_r23 - p_arg_r12 + 2.0f * u * e);
-    p_r /= p_denom;
-
-    float p_t = cuCrealf(p_g) * p_abs_t12 * p_abs_t12 * p_abs_t23 * p_abs_t23;
-    p_t /= p_denom;
-
-    // calculate s polarization fraction, identical to propagate_at_boundary
-    float incident_angle = get_theta(s.surface_normal,-p.direction);
-    float refracted_angle = asinf(sinf(incident_angle)*s.refractive_index1/s.refractive_index2);
+    // calculate s polarization fraction
+    float eta = s.refractive_index1 / s.refractive_index2;
+    float sin2_t = eta * eta * fmaxf(0.0f, 1.0f - cos_t1 * cos_t1);
 
     float3 incident_plane_normal = cross(p.direction, s.surface_normal);
     float incident_plane_normal_length = norm(incident_plane_normal);
@@ -505,32 +519,33 @@ propagate_complex(Photon &p, State &s, curandState &rng, Surface* surface, bool 
         incident_plane_normal = p.polarization;
     else
         incident_plane_normal /= incident_plane_normal_length;
+    float3 p_in = normalize(cross(incident_plane_normal, p.direction));
 
-    float normal_coefficient = dot(p.polarization, incident_plane_normal);
-    float normal_probability = normal_coefficient * normal_coefficient; // i.e. s polarization fraction
+    float E_s = dot(p.polarization, incident_plane_normal);
+    float E_p = dot(p.polarization, p_in);
+    float normal_probability = E_s * E_s; // i.e. s polarization fraction
 
     float transmit = normal_probability * s_t + (1.0f - normal_probability) * p_t;
-    if (!surface->transmissive)
+    if (!surface->transmissive || sin2_t >= 1.0f)
         transmit = 0.0f;
 
     float reflect = normal_probability * s_r + (1.0f - normal_probability) * p_r;
-    float absorb = 1.0f - transmit - reflect;
+    float absorb = fmaxf(0.0f, 1.0f - transmit - reflect);
+    float p_detect = absorb * detect;
+
+    if (use_weights && p_detect > 0.0f) {
+        p.history |= SURFACE_DETECT;
+        p.weight *= p_detect;
+        return BREAK;
+    }
 
     if (use_weights && p.weight > WEIGHT_LOWER_THRESHOLD && absorb < (1.0f - WEIGHT_LOWER_THRESHOLD)) {
         // Prevent absorption and reweight accordingly
         float survive = 1.0f - absorb;
         absorb = 0.0f;
         p.weight *= survive;
-
-        detect /= survive;
         reflect /= survive;
         transmit /= survive;
-    }
-
-    if (use_weights && detect > 0.0f) {
-        p.history |= SURFACE_DETECT;
-        p.weight *= detect;
-        return BREAK;
     }
 
     float uniform_sample = curand_uniform(&rng);
@@ -545,7 +560,7 @@ propagate_complex(Photon &p, State &s, curandState &rng, Surface* surface, bool 
 
         return BREAK;
     }
-    else if (uniform_sample < absorb + reflect || !surface->transmissive) {
+    else if (uniform_sample < absorb + reflect || !surface->transmissive || sin2_t >= 1.0f) {
         // reflect, specularly (default) or diffusely
         float uniform_sample_reflect = curand_uniform(&rng);
         if (uniform_sample_reflect < reflect_diffuse)
@@ -554,10 +569,15 @@ propagate_complex(Photon &p, State &s, curandState &rng, Surface* surface, bool 
             return propagate_at_specular_reflector(p, s);
     }
     else {
-        // refract and transmit
-        p.direction = rotate(s.surface_normal, PI-refracted_angle, incident_plane_normal);
-        p.polarization = cross(incident_plane_normal, p.direction);
-        p.polarization /= norm(p.polarization);
+        // refract and transmit, preserving s/p polarization components
+        float cos_t3 = sqrtf(fmaxf(0.0f, 1.0f - sin2_t));
+        float3 d_trans = normalize(eta * p.direction + (eta * cos_t1 - cos_t3) * s.surface_normal);
+        float3 p_trans = normalize(cross(incident_plane_normal, d_trans));
+        float3 E_out = (sqrtf(fmaxf(0.0f, s_t)) * E_s) * incident_plane_normal
+                     + (sqrtf(fmaxf(0.0f, p_t)) * E_p) * p_trans;
+        float E_len = norm(E_out);
+        p.direction = d_trans;
+        p.polarization = (E_len > 0.0f) ? (E_out / E_len) : incident_plane_normal;
         p.history |= SURFACE_TRANSMIT;
         return CONTINUE;
     }
@@ -573,13 +593,23 @@ propagate_at_wls(Photon &p, State &s, curandState &rng, Surface *surface, bool u
 
     float uniform_sample = curand_uniform(&rng);
 
-    if (use_weights && p.weight > WEIGHT_LOWER_THRESHOLD && absorb < (1.0f - WEIGHT_LOWER_THRESHOLD)) {
-        // Prevent absorption and reweight accordingly
-        float survive = 1.0f - absorb;
-        absorb = 0.0f;
+    float true_absorb = absorb * (1.0f - reemit);
+    if (use_weights && p.weight > WEIGHT_LOWER_THRESHOLD && true_absorb < (1.0f - WEIGHT_LOWER_THRESHOLD)) {
+        // Prevent non-reemitted absorption while preserving WLS reemission
+        float survive = 1.0f - true_absorb;
         p.weight *= survive;
+        float wls_reemit_prob = (absorb * reemit) / survive;
         reflect_diffuse /= survive;
         reflect_specular /= survive;
+        if (uniform_sample < wls_reemit_prob) {
+            p.history |= SURFACE_REEMIT;
+            p.wavelength = sample_cdf(&rng, surface->wavelength_n, surface->wavelength_start, surface->wavelength_step, surface->reemission_cdf);
+            p.direction = uniform_sphere(&rng);
+            p.polarization = random_polarization(p.direction, rng);
+            return CONTINUE;
+        }
+        uniform_sample -= wls_reemit_prob;
+        absorb = 0.0f;
     }
 
     if (uniform_sample < absorb) {
@@ -588,8 +618,7 @@ propagate_at_wls(Photon &p, State &s, curandState &rng, Surface *surface, bool u
             p.history |= SURFACE_REEMIT;
             p.wavelength = sample_cdf(&rng, surface->wavelength_n, surface->wavelength_start, surface->wavelength_step, surface->reemission_cdf);
             p.direction = uniform_sphere(&rng);
-            p.polarization = cross(uniform_sphere(&rng), p.direction);
-            p.polarization /= norm(p.polarization);
+            p.polarization = random_polarization(p.direction, rng);
             return CONTINUE;
         } else {
           p.history |= SURFACE_ABSORB;
@@ -617,16 +646,23 @@ propagate_at_dichroic(Photon &p, State &s, curandState &rng, Surface *surface, b
     float incident_angle = get_theta(s.surface_normal, -p.direction);
     
     const DichroicProps *props = surface->dichroic_props;
-    float idx = interp_idx(incident_angle,props->nangles,props->angles);
-    unsigned int iidx = (int)idx;
-    
-    float reflect_prob_low = interp_property(surface, p.wavelength, props->dichroic_reflect[iidx]);
-    float reflect_prob_high = interp_property(surface, p.wavelength, props->dichroic_reflect[iidx+1]);
-    float transmit_prob_low = interp_property(surface, p.wavelength, props->dichroic_transmit[iidx]);
-    float transmit_prob_high = interp_property(surface, p.wavelength, props->dichroic_transmit[iidx+1]);
-    
-    float reflect_prob = reflect_prob_low + (reflect_prob_high-reflect_prob_low)*(idx-iidx);
-    float transmit_prob = transmit_prob_low + (transmit_prob_high-transmit_prob_low)*(idx-iidx);
+    float reflect_prob, transmit_prob;
+    if (props->nangles <= 1) {
+        reflect_prob = interp_property(surface, p.wavelength, props->dichroic_reflect[0]);
+        transmit_prob = interp_property(surface, p.wavelength, props->dichroic_transmit[0]);
+    } else {
+        float idx = interp_idx(incident_angle, props->nangles, props->angles);
+        unsigned int iidx = min((unsigned int)idx, props->nangles - 2);
+        float frac = fmaxf(0.0f, fminf(1.0f, idx - (float)iidx));
+
+        float reflect_prob_low = interp_property(surface, p.wavelength, props->dichroic_reflect[iidx]);
+        float reflect_prob_high = interp_property(surface, p.wavelength, props->dichroic_reflect[iidx+1]);
+        float transmit_prob_low = interp_property(surface, p.wavelength, props->dichroic_transmit[iidx]);
+        float transmit_prob_high = interp_property(surface, p.wavelength, props->dichroic_transmit[iidx+1]);
+
+        reflect_prob = reflect_prob_low + (reflect_prob_high - reflect_prob_low) * frac;
+        transmit_prob = transmit_prob_low + (transmit_prob_high - transmit_prob_low) * frac;
+    }
     
     float uniform_sample = curand_uniform(&rng);
     if ((uniform_sample < reflect_prob)) {

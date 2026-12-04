@@ -50,6 +50,8 @@ sample_cdf(curandState *rng, int ncdf, float x0, float delta, float *cdf_y)
     }
   
     float delta_cdf_y = cdf_y[upper] - cdf_y[lower];
+    if (delta_cdf_y <= 0.0f)
+	return x0 + delta*lower;
 
     return x0 + delta*lower + delta*(u-cdf_y[lower])/delta_cdf_y;
 }

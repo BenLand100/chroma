@@ -7,13 +7,11 @@ from chroma.make import box
 from chroma.sim import Simulation
 from chroma.demo.optics import water
 from chroma.event import Photons
-from chroma.rootimport import ROOT
-ROOT.gROOT.SetBatch(1)
 
 class TestRayleigh(unittest.TestCase):
     def setUp(self):
         self.cube = Geometry(water)
-        self.cube.add_solid(Solid(box(100,100,100), water, water))
+        self.cube.add_solid(Solid(box(1000,1000,1000), water, water))
         self.geo = create_geometry_from_obj(self.cube, update_bvh_cache=False)
         self.sim = Simulation(self.geo, geant4_processes=0)
 
@@ -40,16 +38,20 @@ class TestRayleigh(unittest.TestCase):
 
         # Compute the dot product between initial and final dir
         rayleigh_scatters = (photons_end.flags & (1 << 4)) > 0
+        self.assertGreater(np.count_nonzero(rayleigh_scatters), 100)
         cos_scatter = (self.photons.dir[rayleigh_scatters] * photons_end.dir[rayleigh_scatters]).sum(axis=1)
-        theta_scatter = np.arccos(cos_scatter)
-        h = ROOT.TH1F('hpx','Histogram',100, 0, np.pi)
-        for ts in theta_scatter:
-            h.Fill(ts)
+        theta_scatter = np.arccos(np.clip(cos_scatter, -1.0, 1.0))
 
-        # The functional form for polarized light should be
-        # (1 + \cos^2 \theta)\sin \theta according to GEANT4 physics
-        # reference manual.
-        f = ROOT.TF1("pol_func", "[0]*(1+cos(x)**2)*sin(x)", 0, np.pi)
-        h.Fit(f, 'NQ')
-        self.assertGreater(f.GetProb(), 1e-3)
+        # The angular PDF for polarized Rayleigh scattering integrated over azimuth is
+        # f(theta) = (3/8) * (1 + cos^2(theta)) * sin(theta) on [0, pi],
+        # whose exact CDF is F(theta) = 0.5 - (3/8)*cos(theta) - (1/8)*cos^3(theta).
+        sorted_theta = np.sort(theta_scatter)
+        n = len(sorted_theta)
+        cos_t = np.cos(sorted_theta)
+        cdf = 0.5 - 0.375 * cos_t - 0.125 * (cos_t ** 3)
+        ecdf_hi = np.arange(1, n + 1, dtype=np.float64) / n
+        ecdf_lo = np.arange(0, n, dtype=np.float64) / n
+        ks_stat = max(np.max(np.abs(ecdf_hi - cdf)), np.max(np.abs(cdf - ecdf_lo)))
+        # Critical value for p = 1e-3 in 1-sample KS test is ~1.95 / sqrt(n)
+        self.assertLess(ks_stat * np.sqrt(n), 1.95)
 

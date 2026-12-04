@@ -108,7 +108,8 @@ class Detector(Geometry):
 
     def set_time_dist_gaussian(self, rms, lo, hi, nsamples=50):
         pdf_x = np.linspace(lo, hi, nsamples+1, endpoint=True)
-        pdf_y = np.exp(-0.5 * (pdf_x[1:]/rms)**2)
+        centers = 0.5 * (pdf_x[:-1] + pdf_x[1:])
+        pdf_y = np.exp(-0.5 * (centers/rms)**2)
         self.time_cdf = self._pdf_to_cdf(pdf_x, pdf_y)
 
     def set_time_dist(self, bin_edges, bin_contents):
@@ -125,7 +126,8 @@ class Detector(Geometry):
 
     def set_charge_dist_gaussian(self, mean, rms, lo, hi, nsamples=50):
         pdf_x = np.linspace(lo, hi, nsamples+1, endpoint=True)
-        pdf_y = np.exp(-0.5 * ((pdf_x[1:] - mean)/rms)**2)
+        centers = 0.5 * (pdf_x[:-1] + pdf_x[1:])
+        pdf_y = np.exp(-0.5 * ((centers - mean)/rms)**2)
         self.charge_cdf = self._pdf_to_cdf(pdf_x, pdf_y)
 
     def num_channels(self):

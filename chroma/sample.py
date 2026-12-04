@@ -35,13 +35,18 @@ def flashlight(phi=np.pi/4, direction=(0,0,1), size=None, dtype=np.double):
 
     c = np.sqrt(1-u**2)
 
-    if np.equal(direction, (0,0,1)).all():
-        rotation_axis = (0,0,1)
+    d = np.asarray(direction, dtype=float)
+    d = d / np.linalg.norm(d)
+    cos_a = float(np.clip(d[2], -1.0, 1.0))
+    if cos_a > 1.0 - 1e-12:
+        rotation_axis = (0, 0, 1)
         rotation_angle = 0.0
+    elif cos_a < -1.0 + 1e-12:
+        rotation_axis = (1, 0, 0)
+        rotation_angle = np.pi
     else:
-        rotation_axis = np.cross((0,0,1), direction)
-        rotation_angle = \
-            -np.arccos(np.dot(direction, (0,0,1))/np.linalg.norm(direction))
+        rotation_axis = np.cross((0, 0, 1), d)
+        rotation_angle = -np.arccos(cos_a)
 
     if size is None:
         return rotate(np.array([c*np.cos(theta), c*np.sin(theta), u]),

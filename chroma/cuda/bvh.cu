@@ -78,10 +78,10 @@ __device__ uint3 quantize3(float3 v, float3 world_origin, float world_scale)
 __device__ uint3 quantize3_cyl(float3 v, float3 world_origin, float world_scale)
 {
   float3 rescaled_v = (v - world_origin) / world_scale / sqrtf(3.0f); 
-  unsigned int z = rescaled_v.z;
+  unsigned int z = (unsigned int)fmaxf(0.0f, fminf(65535.0f, rescaled_v.z));
   rescaled_v.z = 0.0f;
-  unsigned int rho = (unsigned int) norm(rescaled_v);
-  unsigned int phi = (unsigned int) ((atan2f(v.y, v.x)/PI/2.0f + 1.0f) * 65535.0f);
+  unsigned int rho = (unsigned int)fminf(65535.0f, norm(rescaled_v));
+  unsigned int phi = (unsigned int)fmaxf(0.0f, fminf(65535.0f, (atan2f(v.y, v.x)/(2.0f*PI) + 0.5f) * 65535.0f));
 
   return make_uint3(rho, phi, z);
 }
@@ -89,12 +89,12 @@ __device__ uint3 quantize3_cyl(float3 v, float3 world_origin, float world_scale)
 __device__ uint3 quantize3_sph(float3 v, float3 world_origin, float world_scale)
 {
   float3 rescaled_v = (v - world_origin) / world_scale;
+  float r_norm = norm(rescaled_v);
 
-  unsigned int r = (unsigned int) (norm(rescaled_v) / sqrt(3.0f));
-
-  unsigned int phi = (unsigned int) ((atan2f(rescaled_v.y, rescaled_v.x)/PI/2.0f + 1.0f) * 65535.0f);
-  
-  unsigned int theta = (unsigned int) (acosf(rescaled_v.z / norm(rescaled_v)) / PI * 65535.0f);
+  unsigned int r = (unsigned int)fminf(65535.0f, r_norm / sqrtf(3.0f));
+  unsigned int phi = (unsigned int)fmaxf(0.0f, fminf(65535.0f, (atan2f(rescaled_v.y, rescaled_v.x)/(2.0f*PI) + 0.5f) * 65535.0f));
+  float cos_theta = (r_norm > 0.0f) ? fmaxf(-1.0f, fminf(1.0f, rescaled_v.z / r_norm)) : 1.0f;
+  unsigned int theta = (unsigned int)(acosf(cos_theta) / PI * 65535.0f);
  
   return make_uint3(r, theta, phi);
 }
@@ -183,6 +183,9 @@ extern "C"
     if (q_lower.y > 0) q_lower.y--;
     if (q_lower.z > 0) q_lower.z--;
     uint3 q_upper = quantize3(upper, world_origin, world_scale) + 1;
+    if (q_upper.x > 65535u) q_upper.x = 65535u;
+    if (q_upper.y > 65535u) q_upper.y = 65535u;
+    if (q_upper.z > 65535u) q_upper.z = 65535u;
     uint3 q_centroid = quantize3(centroid, world_origin, world_scale);
 
     // Compute Morton code from quantized centroid

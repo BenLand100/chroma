@@ -5,18 +5,16 @@
 __device__ unsigned int
 float_to_sortable_int(float f)
 {
-    return __float_as_int(f);
-    //int i = __float_as_int(f);
-    //unsigned int mask = -(int)(i >> 31) | 0x80000000;
-    //return i ^ mask;
+    unsigned int u = __float_as_uint(f);
+    unsigned int mask = (unsigned int)(-(int)(u >> 31)) | 0x80000000u;
+    return u ^ mask;
 }
 
 __device__ float
 sortable_int_to_float(unsigned int i)
 {
-    return __int_as_float(i);
-    //unsigned int mask = ((i >> 31) - 1) | 0x80000000;
-    //return __int_as_float(i ^ mask);
+    unsigned int mask = ((i >> 31) - 1u) | 0x80000000u;
+    return __uint_as_float(i ^ mask);
 }
 
 extern "C"
@@ -68,7 +66,7 @@ run_daq(curandState *s, unsigned int detection_state,
 		    float charge = sample_cdf(&rng, detector->charge_cdf_len,
 					  detector->charge_cdf_x,
 					  detector->charge_cdf_y);
-		    unsigned int charge_int = roundf(charge / detector->charge_unit);
+		    unsigned int charge_int = (unsigned int)roundf(fmaxf(0.0f, charge) / detector->charge_unit);
 
 		    atomicMin(earliest_time_int + channel_index, time_int);
 		    atomicAdd(channel_q_int + channel_index, charge_int);
@@ -130,7 +128,7 @@ run_daq_many(curandState *s, unsigned int detection_state,
 	int channel_offset = channel_index + i * channel_stride;
 
 	if (curand_uniform(&rng) < weight) {
-	    float time = photon_time + curand_normal(&rng) + 
+	    float time = photon_time +
 	      sample_cdf(&rng, detector->time_cdf_len,
 			 detector->time_cdf_x, detector->time_cdf_y);
 	    unsigned int time_int = float_to_sortable_int(time);
@@ -138,7 +136,7 @@ run_daq_many(curandState *s, unsigned int detection_state,
 	    float charge = sample_cdf(&rng, detector->charge_cdf_len,
 				      detector->charge_cdf_x,
 				      detector->charge_cdf_y);
-	    unsigned int charge_int = roundf(charge / detector->charge_unit);
+	    unsigned int charge_int = (unsigned int)roundf(fmaxf(0.0f, charge) / detector->charge_unit);
 	    
 	    atomicMin(earliest_time_int + channel_offset, time_int);
 	    atomicAdd(channel_q_int + channel_offset, charge_int);

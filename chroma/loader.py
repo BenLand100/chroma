@@ -148,8 +148,10 @@ def load_bvh(geometry,  bvh_name="default",
         start = time.time()
 
         context = create_cuda_context(cuda_device)
-        bvh = make_recursive_grid_bvh(geometry.mesh, target_degree=3)
-        context.pop()
+        try:
+            bvh = make_recursive_grid_bvh(geometry.mesh, target_degree=3)
+        finally:
+            context.pop()
 
         logger.info('BVH generated in %1.1f seconds.' % (time.time() - start))
 
@@ -182,7 +184,8 @@ def create_geometry_from_obj(obj, bvh_name="default",
     geometry.flatten()
 
     if geometry.bvh is None:
-        geometry.bvh = load_bvh(geometry, auto_build_bvh=auto_build_bvh,
+        geometry.bvh = load_bvh(geometry, bvh_name=bvh_name,
+                                auto_build_bvh=auto_build_bvh,
                                 read_bvh_cache=read_bvh_cache,
                                 update_bvh_cache=update_bvh_cache,
                                 cache_dir=cache_dir,

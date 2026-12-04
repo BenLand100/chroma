@@ -1,8 +1,14 @@
 from .unittest_find import unittest
-from chroma.io import root
+try:
+    from chroma.io import root
+    HAS_ROOT = True
+except ImportError:
+    root = None
+    HAS_ROOT = False
 from chroma import event
 import numpy as np
 
+@unittest.skipUnless(HAS_ROOT, 'ROOT not installed')
 class TestRootIO(unittest.TestCase):
     def test_file_write_and_read(self):
         ev = event.Event(1, event.Vertex('e-', pos=(0,0,1), dir=(1,0,0),

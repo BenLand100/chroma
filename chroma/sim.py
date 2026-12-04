@@ -16,11 +16,12 @@ from timeit import default_timer as timer
 def pick_seed():
     """Returns a seed for a random number generator selected using
     a mixture of the current time and the current process ID."""
-    return int(time.time()) ^ (os.getpid() << 16) & 2**32-1
+    return (int(time.time()) ^ (os.getpid() << 16)) & (2**32 - 1)
 
 class Simulation(object):
     def __init__(self, detector, seed=None, cuda_device=None, particle_tracking=False, photon_tracking=False,
-                 geant4_processes=4, nthreads_per_block=64, max_blocks=1024):
+                 geant4_processes=0, nthreads_per_block=64, max_blocks=1024):
+        self.context = None
         self.detector = detector
 
         self.nthreads_per_block = nthreads_per_block
@@ -54,17 +55,46 @@ class Simulation(object):
         self.rng_states = gpu.get_rng_states(self.nthreads_per_block*self.max_blocks, seed=self.seed)
 
         self.pdf_config = None
-     
+
+    def _prepare_events(self, iterable):
+        if isinstance(iterable, event.Photons):
+            return (event.Event(photons_beg=x) for x in [iterable])
+        try:
+            first_element, iterable = itertoolset.peek(iterable)
+        except StopIteration:
+            return iter(())
+
+        if isinstance(first_element, event.Event):
+            if first_element.photons_beg is None:
+                if self.photon_generator is None:
+                    raise RuntimeError(
+                        'Geant4 photon generation is required for Event objects without photons_beg; '
+                        'initialize Simulation(..., geant4_processes>0) with Geant4 installed.'
+                    )
+                iterable = self.photon_generator.generate_events(iterable)
+        elif isinstance(first_element, event.Photons):
+            iterable = (event.Event(photons_beg=x) for x in iterable)
+        elif isinstance(first_element, event.Vertex):
+            if self.photon_generator is None:
+                raise RuntimeError(
+                    'Geant4 photon generation is required for Vertex inputs; '
+                    'initialize Simulation(..., geant4_processes>0) with Geant4 installed.'
+                )
+            iterable = (event.Event(vertices=[vertex]) for vertex in iterable)
+            iterable = self.photon_generator.generate_events(iterable)
+        return iterable
+
     def _simulate_batch(self,batch_events,keep_photons_beg=False,keep_photons_end=False,keep_hits=True,keep_flat_hits=True,run_daq=False, max_steps=100, verbose=False):
-        '''Assumes batch_events is a list of Event objects with photons_beg having evidx set to the index in the array.
+        '''Assumes batch_events is a list of Event objects.
            
            Yields the fully formed events. Do not call directly.'''
         
         t_start = timer()
         
-        #Idea: allocate memory on gpu and copy photons into it, instead of concatenating on CPU?
+        counts = np.array([len(ev.photons_beg) for ev in batch_events], dtype=np.int64)
+        batch_bounds = np.concatenate(([0], np.cumsum(counts)))
         batch_photons = event.Photons.join([ev.photons_beg for ev in batch_events])
-        batch_bounds = np.cumsum(np.concatenate([[0],[len(ev.photons_beg) for ev in batch_events]]))
+        batch_photons.evidx = np.repeat(np.arange(len(batch_events), dtype=np.uint32), counts)
         
         #This copy to gpu has a _lot_ of overhead, want 100k photons at least, hence batches
         #Assume triangles, and weights are unimportant to copy to GPU
@@ -91,36 +121,66 @@ class Simulation(object):
         if keep_photons_end:
             batch_photons_end = gpu_photons.get()
             
-        if hasattr(self.detector, 'num_channels') and (keep_hits or keep_flat_hits):
+        has_channels = hasattr(self.detector, 'num_channels')
+        if has_channels and (keep_hits or keep_flat_hits):
             batch_hits = gpu_photons.get_flat_hits(self.gpu_geometry)
-                
+            if len(batch_hits) > 0:
+                ev_order = np.argsort(batch_hits.evidx, kind='mergesort')
+                batch_hits_sorted = batch_hits[ev_order]
+                ev_starts = np.searchsorted(batch_hits_sorted.evidx, np.arange(len(batch_events), dtype=np.uint32), side='left')
+                ev_ends = np.searchsorted(batch_hits_sorted.evidx, np.arange(len(batch_events), dtype=np.uint32), side='right')
+            else:
+                batch_hits_sorted = batch_hits
+                ev_starts = np.zeros(len(batch_events), dtype=np.int64)
+                ev_ends = np.zeros(len(batch_events), dtype=np.int64)
+
+        if self.photon_tracking:
+            step_photon_ids, step_photons_list = tracking
+            if len(step_photon_ids) > 0:
+                all_ids = np.concatenate(step_photon_ids)
+                all_step_photons = event.Photons.join(step_photons_list)
+                track_order = np.argsort(all_ids, kind='mergesort')
+                sorted_ids = all_ids[track_order]
+                sorted_step_photons = all_step_photons[track_order]
+            else:
+                sorted_ids = np.empty(0, dtype=np.uint32)
+                sorted_step_photons = event.Photons()
+
         for i,(batch_ev,(start_photon,end_photon)) in enumerate(zip(batch_events,zip(batch_bounds[:-1],batch_bounds[1:]))):
                     
             if not keep_photons_beg:
                 batch_ev.photons_beg = None
                 
             if self.photon_tracking:
-                step_photon_ids,step_photons = tracking
-                nphotons = end_photon-start_photon
-                photon_tracks = [[] for i in range(nphotons)]
-                for step_ids,step_photons in zip(step_photon_ids,step_photons):
-                    mask = np.logical_and(step_ids >= start_photon,step_ids<end_photon)
-                    if np.count_nonzero(mask) == 0:
-                        break
-                    photon_ids = step_ids[mask]-start_photon
-                    photons = step_photons[mask]
-                    #Indexing Photons with a scalar changes the internal array shapes...
-                    any(photon_tracks[id].append(photons[i]) for i,id in enumerate(photon_ids))
-                batch_ev.photon_tracks = [event.Photons.join(photons,concatenate=False) if len(photons) > 0 else event.Photons() for photons in photon_tracks]
+                nphotons = int(end_photon - start_photon)
+                if len(sorted_ids) > 0 and nphotons > 0:
+                    p_ids = np.arange(start_photon, end_photon, dtype=sorted_ids.dtype)
+                    t_starts = np.searchsorted(sorted_ids, p_ids, side='left')
+                    t_ends = np.searchsorted(sorted_ids, p_ids, side='right')
+                    batch_ev.photon_tracks = [
+                        sorted_step_photons[s:e] if e > s else event.Photons()
+                        for s, e in zip(t_starts, t_ends)
+                    ]
+                else:
+                    batch_ev.photon_tracks = [event.Photons() for _ in range(nphotons)]
 
             if keep_photons_end:
                 batch_ev.photons_end = batch_photons_end[start_photon:end_photon]
                         
-            if hasattr(self.detector, 'num_channels') and (keep_hits or keep_flat_hits):
-                ev_hits = batch_hits[batch_hits.evidx == i]
+            if has_channels and (keep_hits or keep_flat_hits):
+                ev_hits = batch_hits_sorted[ev_starts[i]:ev_ends[i]]
                 if keep_hits:
-                    #This is kind of expensive computationally, but keep_hits is for diagnostics
-                    batch_ev.hits = { int(chan):ev_hits[ev_hits.channel == chan] for chan in np.unique(ev_hits.channel) }
+                    if len(ev_hits) > 0:
+                        ch_order = np.argsort(ev_hits.channel, kind='mergesort')
+                        ch_sorted = ev_hits[ch_order]
+                        uniq_ch, ch_idx = np.unique(ch_sorted.channel, return_index=True)
+                        ch_ends = np.append(ch_idx[1:], len(ch_sorted))
+                        batch_ev.hits = {
+                            int(chan): ch_sorted[s:e]
+                            for chan, s, e in zip(uniq_ch, ch_idx, ch_ends)
+                        }
+                    else:
+                        batch_ev.hits = {}
                 if keep_flat_hits:
                     batch_ev.flat_hits = ev_hits
                     
@@ -141,18 +201,7 @@ class Simulation(object):
     def simulate(self, iterable, keep_photons_beg=False, keep_photons_end=False,
                  keep_hits=True, keep_flat_hits=True, run_daq=False, max_steps=1000,
                  photons_per_batch=1000000):
-        if isinstance(iterable, event.Photons):
-            first_element, iterable = iterable, [iterable]
-        else:
-            first_element, iterable = itertoolset.peek(iterable)
-
-        if isinstance(first_element, event.Event):
-            iterable = self.photon_generator.generate_events(iterable)
-        elif isinstance(first_element, event.Photons):
-            iterable = (event.Event(photons_beg=x) for x in iterable)
-        elif isinstance(first_element, event.Vertex):
-            iterable = (event.Event(vertices=[vertex]) for vertex in iterable)
-            iterable = self.photon_generator.generate_events(iterable)
+        iterable = self._prepare_events(iterable)
 
         nphotons = 0
         batch_events = []
@@ -160,7 +209,6 @@ class Simulation(object):
         for ev in iterable:
             
             ev.nphotons = len(ev.photons_beg)
-            ev.photons_beg.evidx[:] = len(batch_events)
             
             nphotons += ev.nphotons
             batch_events.append(ev)
@@ -187,10 +235,7 @@ class Simulation(object):
     def create_pdf(self, iterable, tbins, trange, qbins, qrange, nreps=1):
         """Returns tuple: 1D array of channel hit counts, 3D array of
         (channel, time, charge) pdfs."""
-        first_element, iterable = itertoolset.peek(iterable)
-
-        if isinstance(first_element, event.Event):
-            iterable = self.photon_generator.generate_events(iterable)
+        iterable = self._prepare_events(iterable)
 
         pdf_config = (tbins, trange, qbins, qrange)
         if pdf_config != self.pdf_config:
@@ -219,8 +264,8 @@ class Simulation(object):
     def eval_pdf(self, event_channels, iterable, min_twidth, trange, min_qwidth, qrange, min_bin_content=100, nreps=1, ndaq=1, nscatter=1, time_only=True):
         """Returns tuple: 1D array of channel hit counts, 1D array of PDF
         probability densities."""
-        ndaq_per_rep = 64
-        ndaq_reps = ndaq // ndaq_per_rep
+        ndaq_per_rep = min(64, max(1, ndaq))
+        ndaq_reps = max(1, ndaq // ndaq_per_rep)
         gpu_daq = gpu.GPUDaq(self.gpu_geometry, ndaq=ndaq_per_rep)
 
         self.gpu_pdf.setup_pdf_eval(event_channels.hit,
@@ -231,14 +276,9 @@ class Simulation(object):
                                     min_qwidth,
                                     qrange,
                                     min_bin_content=min_bin_content,
-                                    time_only=True)
+                                    time_only=time_only)
 
-        first_element, iterable = itertoolset.peek(iterable)
-
-        if isinstance(first_element, event.Event):
-            iterable = self.photon_generator.generate_events(iterable)
-        elif isinstance(first_element, event.Photons):
-            iterable = (event.Event(photons_beg=x) for x in iterable)
+        iterable = self._prepare_events(iterable)
 
         for ev in iterable:
             gpu_photons_no_scatter = gpu.GPUPhotons(ev.photons_beg, ncopies=nreps)
@@ -290,10 +330,7 @@ class Simulation(object):
         self.gpu_pdf_kernel.setup_moments(nchannels, trange, qrange,
                                           time_only=time_only)
         # Compute bandwidth
-        first_element, bandwidth_iterable = itertoolset.peek(bandwidth_iterable)
-        if isinstance(first_element, event.Event):
-            bandwidth_iterable = \
-                self.photon_generator.generate_events(bandwidth_iterable)
+        bandwidth_iterable = self._prepare_events(bandwidth_iterable)
         for ev in bandwidth_iterable:
             gpu_photons = gpu.GPUPhotons(ev.photons_beg, ncopies=nreps)
             gpu_photons.propagate(self.gpu_geometry, self.rng_states,
@@ -321,10 +358,7 @@ class Simulation(object):
         self.gpu_pdf_kernel.setup_kernel(event_channels.hit,
                                          event_channels.t,
                                          event_channels.q)
-        first_element, kernel_iterable = itertoolset.peek(kernel_iterable)
-        if isinstance(first_element, event.Event):
-            kernel_iterable = \
-                self.photon_generator.generate_events(kernel_iterable)
+        kernel_iterable = self._prepare_events(kernel_iterable)
 
         # Evaluate likelihood using this bandwidth
         for ev in kernel_iterable:
@@ -341,5 +375,21 @@ class Simulation(object):
         
         return self.gpu_pdf_kernel.get_kernel_eval()
 
+    def close(self):
+        if getattr(self, 'context', None) is not None:
+            ctx = self.context
+            self.context = None
+            try:
+                ctx.pop()
+            except cuda.LogicError:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
     def __del__(self):
-        self.context.pop()
+        self.close()

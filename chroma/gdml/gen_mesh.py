@@ -121,23 +121,24 @@ def solid_polyhedra(startphi, deltaphi, numsides, r_list, z_list):
         firstPoint = occ.addPoint(r * vertexLengthFactor, 0, z)
         if r == 0:
             vertices = [firstPoint] * pointsPerBase
-        vertices.append(firstPoint)
-        for i in range(numsides - 1):
-            p_dimTag = occ.copy([(0, vertices[-1])])
-            occ.rotate(p_dimTag,
-                       0, 0, 0,
-                       0, 0, 1,
-                       dphi)
-            vertices.append(p_dimTag[0][1])
-        if deltaphi != np.pi * 2:  # need to add one more rotated point, as well as the origin
-            p_dimTag = occ.copy([(0, vertices[-1])])
-            occ.rotate(p_dimTag,
-                       0, 0, 0,
-                       0, 0, 1,
-                       dphi)
-            vertices.append(p_dimTag[0][1])
-            origin = occ.addPoint(0, 0, z)
-            vertices.append(origin)
+        else:
+            vertices.append(firstPoint)
+            for i in range(numsides - 1):
+                p_dimTag = occ.copy([(0, vertices[-1])])
+                occ.rotate(p_dimTag,
+                           0, 0, 0,
+                           0, 0, 1,
+                           dphi)
+                vertices.append(p_dimTag[0][1])
+            if deltaphi != np.pi * 2:  # need to add one more rotated point, as well as the origin
+                p_dimTag = occ.copy([(0, vertices[-1])])
+                occ.rotate(p_dimTag,
+                           0, 0, 0,
+                           0, 0, 1,
+                           dphi)
+                vertices.append(p_dimTag[0][1])
+                origin = occ.addPoint(0, 0, z)
+                vertices.append(origin)
         planes.append(vertices)
 
     planes = np.asarray(planes)

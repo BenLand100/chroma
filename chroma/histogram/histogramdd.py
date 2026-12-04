@@ -158,7 +158,7 @@ class HistogramDD(object):
         value, err = ma.array(self.hist[filledbins], mask=valuemask), \
             ma.array(self.errs[filledbins], mask=valuemask)
 
-        return uarray((value.filled(fill_value), err.filled(fill_err)))
+        return uarray(value.filled(fill_value), err.filled(fill_err))
 
     def reset(self):
         """Reset all bin contents/errors to zero."""
@@ -173,7 +173,7 @@ class HistogramDD(object):
 
     def usum(self):
         """Return the sum of the bin contents and uncertainty."""
-        return np.sum(uarray((self.hist, self.errs)))
+        return np.sum(uarray(self.hist, self.errs))
 
     def scale(self, c):
         """Scale bin values and errors by `c`."""

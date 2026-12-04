@@ -64,39 +64,32 @@ render(int nthreads, float3 *_origin, float3 *_direction, Geometry *g,
     float3 neg_origin_inv_dir = -origin / direction;
     float3 inv_dir = 1.0f / direction;
 
-    if (n < 1 && !intersect_node(neg_origin_inv_dir, inv_dir, g, root)) {
+    if (n < 1 && !intersect_node(origin, neg_origin_inv_dir, inv_dir, g, root)) {
 	pixels[id] = bg_color;
 	return;
     }
 
-    unsigned int child_ptr_stack[STACK_SIZE];
-    unsigned int nchild_ptr_stack[STACK_SIZE];
-    child_ptr_stack[0] = root.child;
-    nchild_ptr_stack[0] = root.nchild;
+    uint2 stack[STACK_SIZE];
+    stack[0] = make_uint2(root.child, root.nchild);
 
     int curr = 0;
-
-    unsigned int count = 0;
-    unsigned int tri_count = 0;
 
     float *dx = _dx + id*alpha_depth;
     float4 *color_a = _color + id*alpha_depth;
 
     while (curr >= 0) {
-	unsigned int first_child = child_ptr_stack[curr];
-	unsigned int nchild = nchild_ptr_stack[curr];
-	curr--;
+	uint2 entry = stack[curr--];
+	unsigned int first_child = entry.x;
+	unsigned int nchild = entry.y;
 
 	for (unsigned int i=first_child; i < first_child + nchild; i++) {
 	    Node node = get_node(g, i);
-	    count++;
 
-	    if (intersect_node(neg_origin_inv_dir, inv_dir, g, node)) {
+	    if (intersect_node(origin, neg_origin_inv_dir, inv_dir, g, node)) {
 
 	      if (node.nchild == 0) { /* leaf node */
 
 		// This node wraps a triangle
-		tri_count++;
 		Triangle t = get_triangle(g, node.child);
 		if (intersect_triangle(origin, direction, t, distance)) {
 		  if (n < 1) {
@@ -126,16 +119,11 @@ render(int nthreads, float3 *_origin, float3 *_direction, Geometry *g,
 		} // if hit triangle
 		
 	      } else {
-		curr++;
-		child_ptr_stack[curr] = node.child;
-		nchild_ptr_stack[curr] = node.nchild;
+		if (curr + 1 < STACK_SIZE) {
+		  stack[++curr] = make_uint2(node.child, node.nchild);
+		}
 	      } // leaf or internal node?
 	    } // hit node?
-	    
-	    //if (curr >= STACK_SIZE) {
-	    //	printf("warning: intersect_mesh() aborted; node > tail\n");
-	    //	break;
-	    //}
 	} // loop over children, starting with first_child
 	
     } // while nodes on stack
@@ -149,9 +137,9 @@ render(int nthreads, float3 *_origin, float3 *_direction, Geometry *g,
     dxlen[id] = n;
 
     float scale = 1.0f;
-    float fr = 0.0;
-    float fg = 0.0;
-    float fb = 0.0;
+    float fr = 0.0f;
+    float fg = 0.0f;
+    float fb = 0.0f;
     for (int i=0; i < n; i++) {
 	float alpha = color_a[i].w;
 	
@@ -161,7 +149,7 @@ render(int nthreads, float3 *_origin, float3 *_direction, Geometry *g,
 	
 	scale *= (1.0f-alpha);
     }
-    float alpha = ((float)((bg_color & 0xFF000000) >> 24))/255.0;
+    float alpha = ((float)((bg_color & 0xFF000000) >> 24))/255.0f;
     fr += scale*((float)((bg_color & 0xFF0000) >> 16))*alpha;
     fg += scale*((float)((bg_color & 0xFF00) >> 8))*alpha;
     fb += scale*((float)(bg_color & 0xFF))*alpha;
@@ -169,13 +157,14 @@ render(int nthreads, float3 *_origin, float3 *_direction, Geometry *g,
     
     unsigned int a;
     if (n < alpha_depth)
-	a = floorf(255*(1.0f-scale));
+	a = floorf(255.0f*(1.0f-scale));
     else
     	a = 255;
-    	
-    unsigned int red = floorf(fr/(1.0f-scale));
-    unsigned int green = floorf(fg/(1.0f-scale));
-    unsigned int blue = floorf(fb/(1.0f-scale));
+
+    float inv_opacity = (scale < 1.0f) ? (1.0f / (1.0f - scale)) : 0.0f;
+    unsigned int red = floorf(fr * inv_opacity);
+    unsigned int green = floorf(fg * inv_opacity);
+    unsigned int blue = floorf(fb * inv_opacity);
 
     pixels[id] = a << 24 | red << 16 | green << 8 | blue;
 }

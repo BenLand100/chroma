@@ -1,9 +1,14 @@
 
+import importlib.util
 import multiprocessing
 import numpy as np
 import threading
-import zmq
 import uuid
+
+HAS_GEANT4 = (
+    importlib.util.find_spec('chroma.generator._g4chroma') is not None
+    and importlib.util.find_spec('chroma.generator.mute') is not None
+)
 
 class G4GeneratorProcess(multiprocessing.Process):
     def __init__(self, idnum, material, vertex_socket_address, photon_socket_address, seed=None, tracking=False):
@@ -18,6 +23,7 @@ class G4GeneratorProcess(multiprocessing.Process):
         self.daemon = True
 
     def run(self):
+        import zmq
         from . import g4gen
         gen = g4gen.G4Generator(self.material, seed=self.seed)
         context = zmq.Context()
@@ -59,6 +65,7 @@ def partition(num, partitions):
             yield step + (num % partitions)
 
 def vertex_sender(vertex_iterator, zmq_context, vertex_address, pgen):
+    import zmq
     vertex_socket = zmq_context.socket(zmq.PUSH)
     vertex_socket.bind(vertex_address)
     length = 0
@@ -70,6 +77,12 @@ def vertex_sender(vertex_iterator, zmq_context, vertex_address, pgen):
 
 class G4ParallelGenerator(object):
     def __init__(self, nprocesses, material, base_seed=None, tracking=False):
+        if not HAS_GEANT4:
+            raise RuntimeError(
+                'Geant4 extensions (chroma.generator._g4chroma / mute) are not built. '
+                'Install Geant4 and rebuild Chroma, or pass geant4_processes=0 to Simulation().'
+            )
+        import zmq
         self.material = material
         if base_seed is None:
             base_seed = np.random.randint(100000000)
@@ -102,6 +115,7 @@ class G4ParallelGenerator(object):
         self.length = -1
         sender_thread = threading.Thread(target=vertex_sender, args=(vertex_iterator, self.zmq_context, self.vertex_address, self))
         sender_thread.start()
+        import zmq
         p = zmq.Poller()
         p.register(self.photon_socket, zmq.POLLIN)
 

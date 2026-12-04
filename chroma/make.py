@@ -101,7 +101,7 @@ def cube(size, height=None, center=(0,0,0)):
     if height is None:
         height = size
 
-    return linear_extrude([-size/2.0,size/2.0,size/2.0,-size/2.0],[-size/2.0,-size/2.0,size/2.0,size/2.0], height=size, center=center)
+    return linear_extrude([-size/2.0,size/2.0,size/2.0,-size/2.0],[-size/2.0,-size/2.0,size/2.0,size/2.0], height=height, center=center)
 
 def cylinder_along_z(radius, height, points=100):
     angles = np.linspace(0, 2*np.pi, points, endpoint=False)

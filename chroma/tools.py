@@ -16,9 +16,9 @@ def filled_array(value, shape, dtype):
     return a
 
 def ufloat_to_str(x):
-    msd = -int(math.floor(math.log10(x.std_dev())))
+    msd = -int(math.floor(math.log10(x.std_dev)))
     return '%.*f +/- %.*f' % (msd, round(x.nominal_value, msd),
-                              msd, round(x.std_dev(), msd))
+                              msd, round(x.std_dev, msd))
 
 def progress(seq):
     "Print progress while iterating over `seq`."
@@ -167,11 +167,13 @@ def interleave3d(arr, bits):
     if len(arr.shape) != 2 or arr.shape[1] != 3:
         raise Exception('shape mismatch')
 
-    z = np.zeros(arr.shape[0], dtype=np.uint64)
+    arr_u64 = np.asarray(arr, dtype=np.uint64)
+    z = np.zeros(arr_u64.shape[0], dtype=np.uint64)
     for i in range(bits):
-        z |= (arr[:,2] & 1 << i) << (2*i) | \
-             (arr[:,1] & 1 << i) << (2*i+1) | \
-             (arr[:,0] & 1 << i) << (2*i+2)
+        mask = np.uint64(1 << i)
+        z |= ((arr_u64[:,2] & mask) << np.uint64(2*i)) | \
+             ((arr_u64[:,1] & mask) << np.uint64(2*i+1)) | \
+             ((arr_u64[:,0] & mask) << np.uint64(2*i+2))
     return z
 
 def argsort_direction(dir):
@@ -185,7 +187,7 @@ def argsort_direction(dir):
 
     bits = 16
     MAXINT = 2**bits - 1
-    theta = (np.arccos(dir[:,2]) / np.pi * MAXINT).astype(np.uint32)
+    theta = (np.arccos(np.clip(dir[:,2], -1.0, 1.0)) / np.pi * MAXINT).astype(np.uint32)
     phi = ((np.arctan2(dir[:,1], dir[:,0]) / np.pi / 2.0 + 0.5) * MAXINT).astype(np.uint32)
     
     morton = np.zeros(len(dir), dtype=np.uint32)

@@ -63,15 +63,34 @@ template <class T>
 __device__ float
 interp_property(T *m, const float &x, const float *fp)
 {
-    if (x < m->wavelength_start)
+    if (m->wavelength_n <= 1 || x <= m->wavelength_start)
 	return fp[0];
 
-    if (x > (m->wavelength_start + (m->wavelength_n-1)*m->wavelength_step))
+    if (x >= (m->wavelength_start + (m->wavelength_n-1)*m->wavelength_step))
 	return fp[m->wavelength_n-1];
 
-    int jl = (x-m->wavelength_start)/m->wavelength_step;
+    int jl = (int)((x-m->wavelength_start)/m->wavelength_step);
+    if (jl >= (int)m->wavelength_n - 1)
+	jl = (int)m->wavelength_n - 2;
 
     return fp[jl] + (x-(m->wavelength_start + jl*m->wavelength_step))*(fp[jl+1]-fp[jl])/m->wavelength_step;
+}
+
+template <class T>
+__device__ float
+interp_property_deriv(T *m, const float &x, const float *fp)
+{
+    if (m->wavelength_n <= 1 || x <= m->wavelength_start)
+	return 0.0f;
+
+    if (x >= (m->wavelength_start + (m->wavelength_n-1)*m->wavelength_step))
+	return 0.0f;
+
+    int jl = (int)((x-m->wavelength_start)/m->wavelength_step);
+    if (jl >= (int)m->wavelength_n - 1)
+	jl = (int)m->wavelength_n - 2;
+
+    return (fp[jl+1] - fp[jl]) / m->wavelength_step;
 }
 
 #endif

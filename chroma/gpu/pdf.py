@@ -70,19 +70,27 @@ class GPUKernelPDF(object):
         tmom1 = self.tmom1_gpu.get()
         tmom2 = self.tmom2_gpu.get()
 
-        tmean = tmom1 / mom0
-        tvar = np.maximum(tmom2 / mom0 - tmean**2, 0.0) # roundoff can go neg
+        valid_m0 = mom0 > 0
+        tmean = np.divide(tmom1, mom0, out=np.zeros_like(tmom1, dtype=float), where=valid_m0)
+        tvar = np.maximum(np.divide(tmom2, mom0, out=np.zeros_like(tmom2, dtype=float), where=valid_m0) - tmean**2, 0.0)
         trms = tvar**0.5
 
         if self.time_only:
             d = 1
         else:
             d = 2
-        dimensionality_factor = ((4.0/(d+2)) / (mom0/scale_factor))**(-1.0/(d+4))
-        gaussian_density = np.minimum(1.0/trms, (1.0/np.sqrt(2.0*np.pi)) * np.exp(-0.5*((event_time - tmean)/trms))  / trms)
-        time_bandwidths = dimensionality_factor / gaussian_density * rho
-        inv_time_bandwidths = np.zeros_like(time_bandwidths)
-        inv_time_bandwidths[time_bandwidths  > 0] = time_bandwidths[time_bandwidths > 0] ** -1
+        dimensionality_factor = np.zeros_like(mom0, dtype=float)
+        dimensionality_factor[valid_m0] = ((4.0/(d+2)) / (mom0[valid_m0]/scale_factor))**(-1.0/(d+4))
+        inv_time_bandwidths = np.zeros_like(trms, dtype=float)
+        valid_t = valid_m0 & (trms > 0)
+        if valid_t.any():
+            z_t = (event_time[valid_t] - tmean[valid_t]) / trms[valid_t]
+            gaussian_density = np.minimum(1.0 / trms[valid_t], (1.0 / np.sqrt(2.0 * np.pi)) * np.exp(-0.5 * z_t**2) / trms[valid_t])
+            time_bandwidths = dimensionality_factor[valid_t] / gaussian_density * rho
+            pos_bw = time_bandwidths > 0
+            inv_tbw = np.zeros_like(time_bandwidths)
+            inv_tbw[pos_bw] = time_bandwidths[pos_bw] ** -1
+            inv_time_bandwidths[valid_t] = inv_tbw
 
         # precompute inverse to speed up GPU evaluation
         self.inv_time_bandwidths_gpu = ga.to_gpu(
@@ -99,16 +107,24 @@ class GPUKernelPDF(object):
             qmom1 = self.qmom1_gpu.get()
             qmom2 = self.qmom2_gpu.get()
 
-            qmean = qmom1 / mom0
-            qrms = (qmom2 / mom0 - qmean**2)**0.5
+            qmean = np.divide(qmom1, mom0, out=np.zeros_like(qmom1, dtype=float), where=valid_m0)
+            qvar = np.maximum(np.divide(qmom2, mom0, out=np.zeros_like(qmom2, dtype=float), where=valid_m0) - qmean**2, 0.0)
+            qrms = qvar**0.5
 
-            gaussian_density = np.minimum(1.0/qrms, (1.0/np.sqrt(2.0*np.pi)) * np.exp(-0.5*((event_charge - qmean)/qrms))  / qrms)
-
-            charge_bandwidths = dimensionality_factor / gaussian_density * rho
+            inv_charge_bandwidths = np.zeros_like(qrms, dtype=float)
+            valid_q = valid_m0 & (qrms > 0)
+            if valid_q.any():
+                z_q = (event_charge[valid_q] - qmean[valid_q]) / qrms[valid_q]
+                gaussian_density = np.minimum(1.0 / qrms[valid_q], (1.0 / np.sqrt(2.0 * np.pi)) * np.exp(-0.5 * z_q**2) / qrms[valid_q])
+                charge_bandwidths = dimensionality_factor[valid_q] / gaussian_density * rho
+                pos_bw = charge_bandwidths > 0
+                inv_qbw = np.zeros_like(charge_bandwidths)
+                inv_qbw[pos_bw] = charge_bandwidths[pos_bw] ** -1
+                inv_charge_bandwidths[valid_q] = inv_qbw
 
             # precompute inverse to speed up GPU evaluation
-            self.inv_charge_bandwidths_gpu = ga.to_gpu( 
-                (charge_bandwidths**-1).astype(np.float32)
+            self.inv_charge_bandwidths_gpu = ga.to_gpu(
+                inv_charge_bandwidths.astype(np.float32)
                 )
 
     def setup_kernel(self, event_hit, event_time, event_charge):
@@ -295,7 +311,11 @@ class GPUPDF(object):
     @profile_if_possible
     def accumulate_pdf_eval(self, gpuchannels, nthreads_per_block=64, max_blocks=10000):
         "Add the most recent results of run_daq() to the PDF evaluation."
-        self.work_queues = ga.empty(shape=self.event_nhit * (gpuchannels.ndaq+1), dtype=np.uint32)
+        if self.event_nhit == 0:
+            return
+        wq_size = self.event_nhit * (gpuchannels.ndaq + 1)
+        if not hasattr(self, 'work_queues') or self.work_queues.size != wq_size:
+            self.work_queues = ga.empty(shape=wq_size, dtype=np.uint32)
         self.work_queues.fill(1)
 
         self.gpu_funcs.accumulate_bincount(np.int32(self.event_hit_gpu.size),
@@ -341,7 +361,7 @@ class GPUPDF(object):
             if self.time_only:
                 pdf_value[high_stats] = bincount[high_stats].astype(float) / hitcount[high_stats] / self.min_twidth
             else:
-                assert Exception('Unimplemented 2D (time,charge) mode!')
+                raise NotImplementedError('Unimplemented 2D (time,charge) mode!')
 
             pdf_frac_uncert[high_stats] = 1.0/np.sqrt(bincount[high_stats])
 
@@ -362,7 +382,7 @@ class GPUPDF(object):
             if self.time_only:
                 pdf_value[low_stats] = (last_valid_entry[low_stats] + 1).astype(float) / hitcount[low_stats] / distance[low_stats] / 2.0
             else:
-                assert Exception('Unimplemented 2D (time,charge) mode!')
+                raise NotImplementedError('Unimplemented 2D (time,charge) mode!')
 
             pdf_frac_uncert[low_stats] = 1.0/np.sqrt(last_valid_entry[low_stats] + 1)
 

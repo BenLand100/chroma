@@ -101,12 +101,12 @@ class Likelihood(object):
         hit_prob = np.maximum(hit_prob, 0.5 / ntotal)
 
         hit_channel_prob = np.log(hit_prob).sum()
-        log_likelihood = ufloat((hit_channel_prob, 0.0))
+        log_likelihood = ufloat(hit_channel_prob, 0.0)
 
         # Then include the probability densities of the observed
         # charges and times.
-        log_likelihood += ufloat((np.log(pdf_prob[self.event.channels.hit]).sum(),
-                                  0.0))
+        log_likelihood += ufloat(np.log(pdf_prob[self.event.channels.hit]).sum(),
+                                  0.0)
         
         return -log_likelihood
 
@@ -178,7 +178,7 @@ class Likelihood(object):
         avg_like = mom1 / mom0
         rms_like = (mom2 / mom0 - avg_like**2)**0.5
         # Don't forget to return a negative log likelihood
-        return ufloat((-avg_like, rms_like/sqrt(mom0)))
+        return ufloat(-avg_like, rms_like/sqrt(mom0))
 
 if __name__ == '__main__':
     from chroma.demo import detector as build_detector
@@ -212,7 +212,7 @@ if __name__ == '__main__':
 
     import matplotlib.pyplot as plt
 
-    plt.errorbar(x, [v.nominal_value for v in l], [v.std_dev() for v in l])
+    plt.errorbar(x, [v.nominal_value for v in l], [v.std_dev for v in l])
     plt.xlabel('X Position (m)')
     plt.ylabel('Negative Log Likelihood')
     plt.show()

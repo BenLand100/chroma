@@ -1,5 +1,5 @@
 try:
-    from chroma.camera import Camera, EventViewer, view, build
+    from chroma.camera import Camera, EventViewer, view
 except ImportError:
     pass # Allow chroma usage when pygame not present
 from chroma import geometry

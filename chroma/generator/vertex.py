@@ -46,7 +46,7 @@ def particle_gun(particle_name_iter, pos_iter, dir_iter, ke_iter,
     for i, particle_name, pos, dir, ke, t0 in zip(count(start_id), particle_name_iter, pos_iter, dir_iter, ke_iter, t0_iter):
         dir = dir/norm(dir)
         vertex = event.Vertex(particle_name, pos, dir, ke, t0=t0)
-        ev_vertex = event.Event(i, vertex, [vertex])
+        ev_vertex = event.Event(id=i, vertices=[vertex])
         yield ev_vertex
 
 def pi0_gun(pos_iter, dir_iter, ke_iter, t0_iter=constant(0.0), start_id=0, gamma1_dir_iter=None):
@@ -69,7 +69,8 @@ def pi0_gun(pos_iter, dir_iter, ke_iter, t0_iter=constant(0.0), start_id=0, gamm
         gamma1_vertex = event.Vertex('gamma', pos, gamma1_dir, gamma1_e, t0=t0)
         gamma2_vertex = event.Vertex('gamma', pos, gamma2_dir, gamma2_e, t0=t0)
 
-        ev_vertex = event.Event(i, primary_vertex, [gamma1_vertex, gamma2_vertex])
+        ev_vertex = event.Event(id=i, vertices=[gamma1_vertex, gamma2_vertex])
+        ev_vertex.primary_vertex = primary_vertex
 
         yield ev_vertex
 

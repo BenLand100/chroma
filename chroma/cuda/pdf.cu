@@ -16,7 +16,7 @@ bin_hits(int nchannels, float *channel_q, float *channel_time,
     if (id >= nchannels)
 	return;
 
-    unsigned int q = channel_q[id];
+    float q = channel_q[id];
     float t = channel_time[id];
 	
     if (t < 1e8 && t >= tmin && t < tmax && q >= qmin && q < qmax) {
@@ -48,8 +48,8 @@ accumulate_bincount(int nchannels,
     if (channel_id >= nchannels)
 	return;
 
-    float channel_hitcount = hitcount[channel_id];
-    float channel_bincount = bincount[channel_id];
+    unsigned int channel_hitcount = hitcount[channel_id];
+    unsigned int channel_bincount = bincount[channel_id];
     float channel_event_time = event_time[channel_id];
     int channel_event_hit = event_hit[channel_id];
     
@@ -345,7 +345,7 @@ accumulate_kernel_eval(int time_only, int nchannels, unsigned int *event_hit,
 	  float hiarg = (tmax - channel_mc_time)*inv_bandwidth*invroot2;
 	  norm = (erff(hiarg) - erff(loarg)) * rootPiBy2;
 	}
-	float term = expf(-0.5f * arg * arg);
+	float term = expf(-0.5f * arg * arg) * inv_bandwidth;
 
 	time_pdf_values[id] += term / norm;
 
@@ -361,7 +361,7 @@ accumulate_kernel_eval(int time_only, int nchannels, unsigned int *event_hit,
 	  norm = (erff(hiarg) - erff(loarg)) * rootPiBy2;
 	}
 
-	term = expf(-0.5f * arg * arg);
+	term = expf(-0.5f * arg * arg) * inv_bandwidth;
 
 	charge_pdf_values[id] += term / norm;
     }

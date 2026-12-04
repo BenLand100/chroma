@@ -5,6 +5,7 @@ from chroma import generator
 from chroma.generator.vertex import constant_particle_gun
 from chroma.demo.optics import water
 
+@unittest.skipUnless(generator.photon.HAS_GEANT4, 'Geant4 not built')
 class TestG4ParallelGenerator(unittest.TestCase):
     def test_center(self):
         '''Generate Cherenkov light at the center of the world volume'''

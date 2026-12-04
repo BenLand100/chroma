@@ -72,12 +72,16 @@ __global__ void init_rng(int nthreads, curandState *s, unsigned long long seed, 
 } // extern "C"
 """
 
+@pycuda.tools.context_dependent_memoize
+def _get_init_rng_info():
+    state_size = characterize.sizeof('curandStateXORWOW', '#include <curand_kernel.h>')
+    module = pycuda.compiler.SourceModule(init_rng_src, no_extern_c=True)
+    return state_size, module.get_function('init_rng')
+
 def get_rng_states(size, seed=1):
     "Return `size` number of CUDA random number generator states."
-    rng_states = cuda.mem_alloc(size*characterize.sizeof('curandStateXORWOW', '#include <curand_kernel.h>'))
-
-    module = pycuda.compiler.SourceModule(init_rng_src, no_extern_c=True)
-    init_rng = module.get_function('init_rng')
+    state_size, init_rng = _get_init_rng_info()
+    rng_states = cuda.mem_alloc(size * state_size)
 
     init_rng(np.int32(size), rng_states, np.uint64(seed), np.uint64(0), block=(64,1,1), grid=(size//64+1,1))
 
@@ -85,15 +89,13 @@ def get_rng_states(size, seed=1):
 
 def to_float3(arr):
     "Returns an pycuda.gpuarray.vec.float3 array from an (N,3) array."
-    if not arr.flags['C_CONTIGUOUS']:
-        arr = np.asarray(arr, order='c')
-    return arr.astype(np.float32).view(ga.vec.float3)[:,0]
+    arr = np.ascontiguousarray(arr, dtype=np.float32)
+    return arr.view(ga.vec.float3)[:,0]
 
 def to_uint3(arr):
     "Returns a pycuda.gpuarray.vec.uint3 array from an (N,3) array."
-    if not arr.flags['C_CONTIGUOUS']:
-        arr = np.asarray(arr, order='c')
-    return arr.astype(np.uint32).view(ga.vec.uint3)[:,0]
+    arr = np.ascontiguousarray(arr, dtype=np.uint32)
+    return arr.view(ga.vec.uint3)[:,0]
 
 def chunk_iterator(nelements, nthreads_per_block=64, max_blocks=1024):
     """Iterator that yields tuples with the values requried to process
@@ -144,7 +146,7 @@ def create_cuda_context(device_id=None):
 vec_dtypes = set([ x for x in list(ga.vec.__dict__.values()) if isinstance(x,np.dtype) ])
 
 def make_gpu_struct(size, members):
-    struct = cuda.mem_alloc(size)
+    buf = bytearray(size)
 
     i = 0
     for member in members:
@@ -157,14 +159,23 @@ def make_gpu_struct(size, members):
                                 'arrange struct member variables in order of '
                                 'decreasing size.')
 
-            cuda.memcpy_htod(int(struct)+i, np.intp(int(member)).data)
+            raw = np.intp(int(member)).tobytes()
+            if i + 8 > size:
+                raise ValueError('struct buffer overflow: %d > %d' % (i + 8, size))
+            buf[i:i+8] = raw
             i += 8
-        elif np.isscalar(member) or (hasattr(member, 'dtype') and member.dtype in vec_dtypes and member.shape == ()):
-            cuda.memcpy_htod(int(struct)+i, member.data)
-            i += member.nbytes
+        elif hasattr(member, 'dtype') and (np.isscalar(member) or (member.dtype in vec_dtypes and member.shape == ())):
+            raw = member.tobytes()
+            nbytes = len(raw)
+            if i + nbytes > size:
+                raise ValueError('struct buffer overflow: %d > %d' % (i + nbytes, size))
+            buf[i:i+nbytes] = raw
+            i += nbytes
         else:
-            raise TypeError('expected a GPU device pointer or scalar type.')
+            raise TypeError('expected a GPU device pointer or numpy scalar/vector type.')
 
+    struct = cuda.mem_alloc(size)
+    cuda.memcpy_htod(struct, bytes(buf))
     return struct
 
 def format_size(size):

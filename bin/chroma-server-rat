@@ -23,15 +23,15 @@ if __name__ == '__main__':
     
     #build some geometry, should have numbered photosensitive surfaces (channels)
     geo = load_geometry_from_string(args.detector)
-    sim = Simulation(geo)
+    sim = Simulation(geo, geant4_processes=0)
     
     while True:
         #packed photon data from c++
         msg = socket.recv()
         #parse it into a Photons object to propagate
-        numphotons,eventid = np.fromstring(msg[:8],dtype=np.uint32)
-        x,y,z,dx,dy,dz,polx,poly,polz,wavelen,t = np.split(np.fromstring(msg[8:8+8*11*numphotons],dtype=np.double),11)
-        trackid = np.fromstring(msg[8*11*numphotons:],dtype=np.uint32)
+        numphotons,eventid = np.frombuffer(msg[:8],dtype=np.uint32)
+        x,y,z,dx,dy,dz,polx,poly,polz,wavelen,t = np.split(np.frombuffer(msg[8:8+8*11*numphotons],dtype=np.double),11)
+        trackid = np.frombuffer(msg[8+8*11*numphotons:],dtype=np.uint32)
         pos = np.vstack((x,y,z)).T
         dir = np.vstack((dx,dy,dz)).T
         pol = np.vstack((polx,poly,polz)).T

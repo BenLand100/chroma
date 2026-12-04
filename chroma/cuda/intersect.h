@@ -11,7 +11,7 @@
 
 // INFINITY is already defined elsewhere
 #define CHROMA_INFINITY __int_as_float(0x7f800000)
-#define CHROMA_EPSILON 1e-6
+#define CHROMA_EPSILON 1e-6f
 
 /* Tests the intersection between a ray and a triangle.
    If the ray intersects the triangle, set `distance` to the distance from
@@ -73,14 +73,14 @@ intersect_triangle(const float3 &origin, const float3 &direction,
         a = dot(edge1,h);
         if (a > -FLT_EPSILON && a < FLT_EPSILON)
             return false;    // This ray is parallel to this triangle.
-        f = 1.0/a;
+        f = 1.0f/a;
         s = origin - triangle.v0;
         u = f * dot(s,h);
-        if (u < -CHROMA_EPSILON || u > 1.0+CHROMA_EPSILON)
+        if (u < -CHROMA_EPSILON || u > 1.0f+CHROMA_EPSILON)
             return false;
         q = cross(s,edge1);
         v = f * dot(direction,q);
-        if (v < -CHROMA_EPSILON || u + v > 1.0+CHROMA_EPSILON)
+        if (v < -CHROMA_EPSILON || u + v > 1.0f+CHROMA_EPSILON)
             return false;
         // At this stage we can compute t to find out where the intersection point is on the line.
         float t = f * dot(edge2,q);
@@ -104,7 +104,7 @@ intersect_triangle(const float3 &origin, const float3 &direction,
 */
 
 __device__ bool
-intersect_box(const float3 &neg_origin_inv_dir, const float3 &inv_dir,
+intersect_box(const float3 &origin, const float3 &neg_origin_inv_dir, const float3 &inv_dir,
 	      const float3 &lower_bound, const float3 &upper_bound,
 	      float& distance_to_box)
 {
@@ -116,8 +116,10 @@ intersect_box(const float3 &neg_origin_inv_dir, const float3 &inv_dir,
 	  t0 = lower_bound.x * inv_dir.x + neg_origin_inv_dir.x;
 	  t1 = upper_bound.x * inv_dir.x + neg_origin_inv_dir.x;
 	
-	  tmin = max(tmin, min(t0, t1));
-	  tmax = min(tmax, max(t0, t1));
+	  tmin = fmaxf(tmin, fminf(t0, t1));
+	  tmax = fminf(tmax, fmaxf(t0, t1));
+	} else if (origin.x < lower_bound.x || origin.x > upper_bound.x) {
+	  return false;
 	}
 
 	// Y
@@ -125,8 +127,10 @@ intersect_box(const float3 &neg_origin_inv_dir, const float3 &inv_dir,
 	  t0 = lower_bound.y * inv_dir.y + neg_origin_inv_dir.y;
 	  t1 = upper_bound.y * inv_dir.y + neg_origin_inv_dir.y;
 	
-	  tmin = max(tmin, min(t0, t1));
-	  tmax = min(tmax, max(t0, t1));
+	  tmin = fmaxf(tmin, fminf(t0, t1));
+	  tmax = fminf(tmax, fmaxf(t0, t1));
+	} else if (origin.y < lower_bound.y || origin.y > upper_bound.y) {
+	  return false;
 	}
 
 	// Z
@@ -134,8 +138,10 @@ intersect_box(const float3 &neg_origin_inv_dir, const float3 &inv_dir,
 	  t0 = lower_bound.z * inv_dir.z + neg_origin_inv_dir.z;
 	  t1 = upper_bound.z * inv_dir.z + neg_origin_inv_dir.z;
 	
-	  tmin = max(tmin, min(t0, t1));
-	  tmax = min(tmax, max(t0, t1));
+	  tmin = fmaxf(tmin, fminf(t0, t1));
+	  tmax = fminf(tmax, fmaxf(t0, t1));
+	} else if (origin.z < lower_bound.z || origin.z > upper_bound.z) {
+	  return false;
 	}
 
 	if (tmin > tmax)

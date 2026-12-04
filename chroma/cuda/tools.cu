@@ -12,10 +12,15 @@ interleave(int nthreads, unsigned long long *x, unsigned long long *y,
     if (id >= nthreads)
 	return;
 
+    unsigned long long xv = x[id];
+    unsigned long long yv = y[id];
+    unsigned long long zv = z[id];
+    unsigned long long out = dest[id];
     for (int i=0; i < bits; i++)
-	dest[id] |= (x[id] & 1 << i) << (2*i) |
-	            (y[id] & 1 << i) << (2*i+1) |
-	            (z[id] & 1 << i) << (2*i+2);
+	out |= ((xv & (1ULL << i)) << (2*i)) |
+	       ((yv & (1ULL << i)) << (2*i+1)) |
+	       ((zv & (1ULL << i)) << (2*i+2));
+    dest[id] = out;
 }
 
 } // extern "C"

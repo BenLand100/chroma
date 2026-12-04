@@ -293,7 +293,7 @@ class Camera(multiprocessing.Process):
         try:
             pygame.image.save(self.screen, path)
         except ImportError:
-            import Image
+            from PIL import Image
             mode = 'RGBA'
             data = self.screen.get_buffer()
             im = Image.frombuffer(mode,self.size,data,'raw',mode,0,1)
@@ -452,9 +452,9 @@ class Camera(multiprocessing.Process):
             else:
                 pixels = (pixels1 & 0xff0000) | (pixels2 & 0x00ffff)
 
-            alpha = ((0xff & (pixels1 >> 24)) + (0xff & (pixels2 >> 24)))/2
+            alpha = ((0xff & (pixels1 >> 24)) + (0xff & (pixels2 >> 24))) // 2
 
-            pixels |= (alpha << 24)
+            pixels |= (alpha.astype(np.uint32) << np.uint32(24))
         else:
             pixels = self.pixels_gpu.get(pagelocked=True)
             
@@ -738,7 +738,7 @@ class RevIter:
         n = self.l[self.i]
         self.i += 1
         if self.i >= len(self.l):
-            self.i = len(self.l-1)
+            self.i = len(self.l) - 1
         return n
     def __len__(self):
         return len(self.l)
@@ -901,7 +901,7 @@ class EventViewer(Camera):
                 elif self.photons_only_type == 'reemit':
                     selector = reemission
                 else:
-                    raise Exception('Unknown only type: %s'%only)
+                    raise Exception('Unknown only type: %s' % self.photons_only_type)
                 tracks = [t for t,m in zip(tracks,selector) if m]
                 cherenkov = cherenkov[selector]
                 scintillation = scintillation[selector]
@@ -948,7 +948,7 @@ class EventViewer(Camera):
             sum_t[ev.channels.hit]   += ev.channels.t[ev.channels.hit]
             sum_q[ev.channels.hit]   += ev.channels.q[ev.channels.hit]
             
-            if i % (nevents / 100 + 1) == 0:
+            if i % (nevents // 100 + 1) == 0:
                 print('.', end=' ', file=sys.stderr)
 
         self.sum_hit = sum_hit

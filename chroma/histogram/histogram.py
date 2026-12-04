@@ -82,10 +82,10 @@ class Histogram(object):
             ma.masked_where(mbins.mask, self.errs[mbins.filled(0)])
 
         if np.iterable(x):
-            return uarray((value.filled(fill_value), err.filled(fill_err)))
+            return uarray(value.filled(fill_value), err.filled(fill_err))
         else:
-            return ufloat((value.filled(fill_value).item(), \
-                               err.filled(fill_err).item()))
+            return ufloat(value.filled(fill_value).item(),
+                          err.filled(fill_err).item())
 
     def interp(self, x):
         """
@@ -127,9 +127,9 @@ class Histogram(object):
         See sum().
         """
         if width:
-            return np.dot(np.diff(self.bins), uarray((self.hist, self.errs)))
+            return np.dot(np.diff(self.bins), uarray(self.hist, self.errs))
         else:
-            return np.sum(uarray((self.hist, self.errs)))
+            return np.sum(uarray(self.hist, self.errs))
 
     def integrate(self, x1, x2, width=False):
         """
@@ -157,9 +157,9 @@ class Histogram(object):
 
         if width:
             return np.dot(np.diff(self.bins[i1:i2+2]),
-                          uarray((self.hist[i1:i2+1], self.errs[i1:i2+1])))
+                          uarray(self.hist[i1:i2+1], self.errs[i1:i2+1]))
         else:
-            return np.sum(uarray((self.hist[i1:i2+1], self.errs[i1:i2+1])))
+            return np.sum(uarray(self.hist[i1:i2+1], self.errs[i1:i2+1]))
 
     def scale(self, c):
         """Scale bin contents and errors by `c`."""

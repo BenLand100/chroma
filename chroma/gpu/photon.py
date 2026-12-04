@@ -33,32 +33,32 @@ class GPUPhotons(object):
         self.wavelengths = ga.empty(shape=nphotons*ncopies, dtype=np.float32)
         self.t = ga.empty(shape=nphotons*ncopies, dtype=np.float32)
         self.last_hit_triangles = ga.empty(shape=nphotons*ncopies, dtype=np.int32)
-        if not copy_triangles:
+        if not copy_triangles and nphotons > 0:
             self.last_hit_triangles.fill(-1)
-        if not copy_flags:
+        if not copy_flags and nphotons > 0:
             self.flags = ga.zeros(shape=nphotons*ncopies, dtype=np.uint32)
         else:
             self.flags = ga.empty(shape=nphotons*ncopies, dtype=np.uint32)
-        if not copy_weights:
-            self.weights = ga.ones_like(self.last_hit_triangles, dtype=np.float32)
-        else:
-            self.weights = ga.empty(shape=nphotons*ncopies, dtype=np.float32)
-        self.evidx = ga.empty(shape=nphotons, dtype=np.uint32)
+        self.weights = ga.empty(shape=nphotons*ncopies, dtype=np.float32)
+        if not copy_weights and nphotons > 0:
+            self.weights.fill(1.0)
+        self.evidx = ga.empty(shape=nphotons*ncopies, dtype=np.uint32)
 
         # Assign the provided photons to the beginning (possibly
-        # the entire array if ncopies is 1
-        self.pos[:nphotons].set(to_float3(photons.pos))
-        self.dir[:nphotons].set(to_float3(photons.dir))
-        self.pol[:nphotons].set(to_float3(photons.pol))
-        self.wavelengths[:nphotons].set(photons.wavelengths.astype(np.float32))
-        self.t[:nphotons].set(photons.t.astype(np.float32))
-        if copy_triangles:
-            self.last_hit_triangles[:nphotons].set(photons.last_hit_triangles.astype(np.int32))
-        if copy_flags:
-            self.flags[:nphotons].set(photons.flags.astype(np.uint32))
-        if copy_weights:
-            self.weights[:nphotons].set(photons.weights.astype(np.float32))
-        self.evidx[:nphotons].set(photons.evidx.astype(np.uint32))
+        # the entire array if ncopies is 1)
+        if nphotons > 0:
+            self.pos[:nphotons].set(to_float3(photons.pos))
+            self.dir[:nphotons].set(to_float3(photons.dir))
+            self.pol[:nphotons].set(to_float3(photons.pol))
+            self.wavelengths[:nphotons].set(np.ascontiguousarray(photons.wavelengths, dtype=np.float32))
+            self.t[:nphotons].set(np.ascontiguousarray(photons.t, dtype=np.float32))
+            if copy_triangles:
+                self.last_hit_triangles[:nphotons].set(np.ascontiguousarray(photons.last_hit_triangles, dtype=np.int32))
+            if copy_flags:
+                self.flags[:nphotons].set(np.ascontiguousarray(photons.flags, dtype=np.uint32))
+            if copy_weights:
+                self.weights[:nphotons].set(np.ascontiguousarray(photons.weights, dtype=np.float32))
+            self.evidx[:nphotons].set(np.ascontiguousarray(photons.evidx, dtype=np.uint32))
 
         module = get_cu_module('propagate.cu', options=cuda_options)
         self.gpu_funcs = GPUFuncs(module)
@@ -94,28 +94,34 @@ class GPUPhotons(object):
         return event.Photons(pos, dir, pol, wavelengths, t, last_hit_triangles, flags, weights, evidx)
         
     def get_hits(self, *args, **kwargs):
-        '''Return a map of GPUPhoton objects containing only photons that
+        '''Return a map of Photons objects containing only photons that
         have a particular bit set in their history word and were detected by
         a channel.'''
-        flat_hits = self.get_flat_hits(*args,**kwargs)
-        hitmap = {}
-        for chan in np.unique(flat_hits.channel):
-            mask = (flat_hits.channel == chan).astype(bool)
-            hitmap[int(chan)] = flat_hits[mask]
-        return hitmap
+        flat_hits = self.get_flat_hits(*args, **kwargs)
+        if len(flat_hits) == 0:
+            return {}
+        order = np.argsort(flat_hits.channel, kind='mergesort')
+        sorted_hits = flat_hits[order]
+        uniq_ch, ch_idx = np.unique(sorted_hits.channel, return_index=True)
+        ch_ends = np.append(ch_idx[1:], len(sorted_hits))
+        return {
+            int(chan): sorted_hits[s:e]
+            for chan, s, e in zip(uniq_ch, ch_idx, ch_ends)
+        }
 
     def get_flat_hits(self, gpu_detector, target_flag=(0x1<<2), nthreads_per_block=64, max_blocks=1024,
                start_photon=None, nphotons=None, no_map=False):
-        '''GPUPhoton objects containing only photons that
+        '''Return a Photons object containing only photons that
         have a particular bit set in their history word and were detected by
         a channel.'''
-        cuda.Context.get_current().synchronize()
-        index_counter_gpu = ga.zeros(shape=1, dtype=np.uint32)
-        cuda.Context.get_current().synchronize()
         if start_photon is None:
             start_photon = 0
         if nphotons is None:
             nphotons = self.pos.size - start_photon
+        if nphotons <= 0:
+            return event.Photons()
+
+        index_counter_gpu = ga.zeros(shape=1, dtype=np.uint32)
 
         # First count how much space we need
         for first_photon, photons_this_round, blocks in chunk_iterator(nphotons, nthreads_per_block, max_blocks):
@@ -129,8 +135,9 @@ class GPUPhotons(object):
                                          index_counter_gpu,
                                          block=(nthreads_per_block,1,1), 
                                          grid=(blocks, 1))
-        cuda.Context.get_current().synchronize()
         reduced_nphotons = int(index_counter_gpu.get()[0])
+        if reduced_nphotons == 0:
+            return event.Photons()
         
         # Then allocate new storage space
         pos = ga.empty(shape=reduced_nphotons, dtype=ga.vec.float3)
@@ -144,22 +151,21 @@ class GPUPhotons(object):
         evidx = ga.empty(shape=reduced_nphotons, dtype=np.uint32)
         channels = ga.empty(shape=reduced_nphotons, dtype=np.int32)
 
-        # And finaly copy hits, if there are any
-        if reduced_nphotons > 0:
-            index_counter_gpu.fill(0)
-            for first_photon, photons_this_round, blocks in \
-                    chunk_iterator(nphotons, nthreads_per_block, max_blocks):
-                self.gpu_funcs.copy_photon_hits(np.int32(start_photon+first_photon), 
-                                            np.int32(photons_this_round), 
-                                            np.uint32(target_flag),
-                                            gpu_detector.solid_id_map,
-                                            gpu_detector.detector_gpu,
-                                            index_counter_gpu, 
-                                            self.pos, self.dir, self.wavelengths, self.pol, self.t, self.flags, self.last_hit_triangles, self.weights, self.evidx,
-                                            pos, dir, wavelengths, pol, t, flags, last_hit_triangles, weights, evidx, channels,
-                                            block=(nthreads_per_block,1,1), 
-                                            grid=(blocks, 1))
-            assert index_counter_gpu.get()[0] == reduced_nphotons
+        # Copy hits
+        index_counter_gpu.fill(0)
+        for first_photon, photons_this_round, blocks in \
+                chunk_iterator(nphotons, nthreads_per_block, max_blocks):
+            self.gpu_funcs.copy_photon_hits(np.int32(start_photon+first_photon), 
+                                        np.int32(photons_this_round), 
+                                        np.uint32(target_flag),
+                                        gpu_detector.solid_id_map,
+                                        gpu_detector.detector_gpu,
+                                        index_counter_gpu, 
+                                        self.pos, self.dir, self.wavelengths, self.pol, self.t, self.flags, self.last_hit_triangles, self.weights, self.evidx,
+                                        pos, dir, wavelengths, pol, t, flags, last_hit_triangles, weights, evidx, channels,
+                                        block=(nthreads_per_block,1,1), 
+                                        grid=(blocks, 1))
+        assert index_counter_gpu.get()[0] == reduced_nphotons
             
         pos = pos.get().view(np.float32).reshape((len(pos),3))
         dir = dir.get().view(np.float32).reshape((len(dir),3))
@@ -171,7 +177,6 @@ class GPUPhotons(object):
         weights = weights.get()
         evidx = evidx.get()
         channels = channels.get()
-        hitmap = {}
         return event.Photons(pos, dir, pol, wavelengths, t, last_hit_triangles, flags, weights, evidx, channels)
         
     def iterate_copies(self):
@@ -204,6 +209,8 @@ class GPUPhotons(object):
             number of curandStates.
         """
         nphotons = self.pos.size
+        if nphotons == 0:
+            return ([], []) if track else None
         step = 0
         input_queue = np.empty(shape=nphotons+1, dtype=np.uint32)
         input_queue[0] = 0
@@ -253,7 +260,6 @@ class GPUPhotons(object):
 
         if ga.max(self.flags).get() & (1 << 31):
             print("WARNING: ABORTED PHOTONS", file=sys.stderr)
-        cuda.Context.get_current().synchronize()
         
         if track:
             return step_photon_ids,step_photons
@@ -290,13 +296,12 @@ class GPUPhotons(object):
                start_photon=None, nphotons=None):
         '''Return a new GPUPhoton object containing only photons that
         have a particular bit set in their history word.'''
-        cuda.Context.get_current().synchronize()
-        index_counter_gpu = ga.zeros(shape=1, dtype=np.uint32)
-        cuda.Context.get_current().synchronize()
         if start_photon is None:
             start_photon = 0
         if nphotons is None:
             nphotons = self.pos.size - start_photon
+
+        index_counter_gpu = ga.zeros(shape=1, dtype=np.uint32)
 
         # First count how much space we need
         for first_photon, photons_this_round, blocks in \
@@ -307,7 +312,6 @@ class GPUPhotons(object):
                                          index_counter_gpu, self.flags,
                                          block=(nthreads_per_block,1,1), 
                                          grid=(blocks, 1))
-        cuda.Context.get_current().synchronize()
         reduced_nphotons = int(index_counter_gpu.get()[0])
         # Then allocate new storage space
         pos = ga.empty(shape=reduced_nphotons, dtype=ga.vec.float3)
@@ -335,18 +339,6 @@ class GPUPhotons(object):
                                             grid=(blocks, 1))
             assert index_counter_gpu.get()[0] == reduced_nphotons
         return GPUPhotonsSlice(pos, dir, pol, wavelengths, t, last_hit_triangles, flags, weights, evidx)
-
-    def __del__(self):
-        del self.pos
-        del self.dir
-        del self.pol
-        del self.wavelengths
-        del self.t
-        del self.flags
-        del self.last_hit_triangles
-        # Free up GPU memory quickly if now available
-        gc.collect()
-
 
     def __len__(self):
         return self.pos.size

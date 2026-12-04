@@ -77,7 +77,7 @@ def create_leaf_nodes(mesh, morton_bits=16, round_to_multiple=1):
                               block=(nthreads_per_block,1,1),
                               grid=(nblocks_this_iter,1))
 
-    morton_codes_host = morton_codes.get() >> (16 - morton_bits)
+    morton_codes_host = morton_codes.get() >> (3 * (16 - morton_bits))
     return world_coords, nodes.get(), morton_codes_host
 
 
@@ -140,7 +140,7 @@ def area_sort_nodes(gpu_geometry, layer_bounds):
     for start, end in bounds:
         bvh_funcs.area_sort_child(np.uint32(start),
                                   np.uint32(end),
-                                  gpu_geometry,
+                                  gpu_geometry.gpudata,
                                   block=(nthreads_per_block,1,1),
                                   grid=(120,1))
     return gpu_geometry.nodes.get()
@@ -151,7 +151,7 @@ def merge_nodes(nodes, degree, max_ratio=None):
                                include_source_directory=True)
     bvh_funcs = GPUFuncs(bvh_module)
     
-    nparent = len(nodes) / degree
+    nparent = len(nodes) // degree
     if len(nodes) % degree != 0:
         nparent += 1
 
@@ -273,7 +273,7 @@ def optimize_layer(orig_nodes):
 
     nodes = ga.to_gpu(orig_nodes)
     n = len(nodes)
-    areas = ga.empty(shape=n/2, dtype=np.uint64)
+    areas = ga.empty(shape=n // 2, dtype=np.uint64)
     nthreads_per_block = 128
 
     min_areas = ga.empty(shape=int(np.ceil(n/float(nthreads_per_block))), dtype=np.uint64)
@@ -287,11 +287,11 @@ def optimize_layer(orig_nodes):
     i = 0
     skips = 0
     swaps = 0
-    while i < n/2 - 1:
+    while i < n // 2 - 1:
         # How are we doing?
         if i % update == 0:
             for first_index, elements_this_iter, nblocks_this_iter in \
-                    chunk_iterator(n/2, nthreads_per_block, max_blocks=10000):
+                    chunk_iterator(n // 2, nthreads_per_block, max_blocks=10000):
 
                 bvh_funcs.pair_area(np.uint32(first_index),
                                     np.uint32(elements_this_iter),
@@ -352,7 +352,7 @@ def optimize_layer(orig_nodes):
         i += 1
 
     for first_index, elements_this_iter, nblocks_this_iter in \
-            chunk_iterator(n/2, nthreads_per_block, max_blocks=10000):
+            chunk_iterator(n // 2, nthreads_per_block, max_blocks=10000):
 
         bvh_funcs.pair_area(np.uint32(first_index),
                             np.uint32(elements_this_iter),

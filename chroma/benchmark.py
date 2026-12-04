@@ -16,8 +16,13 @@ from chroma.transform import normalize
 from chroma.demo.optics import water
 from chroma.loader import create_geometry_from_obj
 
-# Generator processes need to fork BEFORE the GPU context is setup
-g4generator = generator.photon.G4ParallelGenerator(4, water)
+_g4generator = None
+
+def _get_g4generator():
+    global _g4generator
+    if _g4generator is None:
+        _g4generator = generator.photon.G4ParallelGenerator(4, water)
+    return _g4generator
 
 def intersect(gpu_geometry, number=100, nphotons=500000, nthreads_per_block=64,
               max_blocks=1024):
@@ -43,7 +48,7 @@ def intersect(gpu_geometry, number=100, nphotons=500000, nthreads_per_block=64,
             # first kernel call incurs some driver overhead
             run_times.append(elapsed)
 
-    return nphotons/ufloat((np.mean(run_times),np.std(run_times)))
+    return nphotons/ufloat(np.mean(run_times), np.std(run_times))
 
 def load_photons(number=100, nphotons=500000):
     """Returns the average number of photons moved to the GPU device memory
@@ -65,7 +70,7 @@ def load_photons(number=100, nphotons=500000):
             # first kernel call incurs some driver overhead
             run_times.append(elapsed)
 
-    return nphotons/ufloat((np.mean(run_times),np.std(run_times)))
+    return nphotons/ufloat(np.mean(run_times), np.std(run_times))
 
 def propagate(gpu_detector, number=10, nphotons=500000, nthreads_per_block=64,
               max_blocks=1024):
@@ -93,7 +98,7 @@ def propagate(gpu_detector, number=10, nphotons=500000, nthreads_per_block=64,
             # first kernel call incurs some driver overhead
             run_times.append(elapsed)
 
-    return nphotons/ufloat((np.mean(run_times),np.std(run_times)))
+    return nphotons/ufloat(np.mean(run_times), np.std(run_times))
 
 @tools.profile_if_possible
 def pdf(gpu_detector, npdfs=10, nevents=100, nreps=16, ndaq=1,
@@ -130,7 +135,7 @@ def pdf(gpu_detector, npdfs=10, nevents=100, nreps=16, ndaq=1,
                                                             (1,0,0), 100)
         vertex_iter = itertools.islice(vertex_gen, nevents)
 
-        for ev in g4generator.generate_events(vertex_iter):
+        for ev in _get_g4generator().generate_events(vertex_iter):
             gpu_photons = gpu.GPUPhotons(ev.photons_beg, ncopies=nreps)
 
             gpu_photons.propagate(gpu_detector, rng_states,
@@ -151,7 +156,7 @@ def pdf(gpu_detector, npdfs=10, nevents=100, nreps=16, ndaq=1,
             # first kernel call incurs some driver overhead
             run_times.append(elapsed)
 
-    return nevents*nreps*ndaq/ufloat((np.mean(run_times),np.std(run_times)))
+    return nevents*nreps*ndaq/ufloat(np.mean(run_times), np.std(run_times))
 
 @tools.profile_if_possible
 def pdf_eval(gpu_detector, npdfs=10, nevents=25, nreps=16, ndaq=128,
@@ -176,7 +181,7 @@ def pdf_eval(gpu_detector, npdfs=10, nevents=25, nreps=16, ndaq=128,
     rng_states = gpu.get_rng_states(nthreads_per_block*max_blocks)
 
     # Make data event
-    data_ev = next(g4generator.generate_events(itertools.islice(generator.vertex.constant_particle_gun('e-', (0,0,0),
+    data_ev = next(_get_g4generator().generate_events(itertools.islice(generator.vertex.constant_particle_gun('e-', (0,0,0),
                                                                                                   (1,0,0), 100),
                                                            1)))
     gpu_photons = gpu.GPUPhotons(data_ev.photons_beg)
@@ -210,7 +215,7 @@ def pdf_eval(gpu_detector, npdfs=10, nevents=25, nreps=16, ndaq=128,
                                                             (1,0,0), 100)
         vertex_iter = itertools.islice(vertex_gen, nevents)
 
-        for ev in g4generator.generate_events(vertex_iter):
+        for ev in _get_g4generator().generate_events(vertex_iter):
             gpu_photons = gpu.GPUPhotons(ev.photons_beg, ncopies=nreps)
 
             gpu_photons.propagate(gpu_detector, rng_states,
@@ -230,7 +235,7 @@ def pdf_eval(gpu_detector, npdfs=10, nevents=25, nreps=16, ndaq=128,
             # first kernel call incurs some driver overhead
             run_times.append(elapsed)
 
-    return nevents*nreps*ndaq/ufloat((np.mean(run_times),np.std(run_times)))
+    return nevents*nreps*ndaq/ufloat(np.mean(run_times), np.std(run_times))
 
 
 if __name__ == '__main__':

@@ -166,7 +166,7 @@ class Cache(object):
         if not os.path.exists(geo_file):
             raise GeometryNotFoundError(name)
         
-        if os.path.exists(default_geo_file):
+        if os.path.lexists(default_geo_file):
             if os.path.islink(default_geo_file):
                 os.remove(default_geo_file)
             else:

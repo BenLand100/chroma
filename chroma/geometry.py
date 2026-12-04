@@ -74,7 +74,8 @@ class Mesh(object):
         '''
         if len(self.triangles) == 0:
             return
-        mask = np.array([(len(set(x)) == 3) for x in self.triangles])
+        t = self.triangles
+        mask = (t[:, 0] != t[:, 1]) & (t[:, 1] != t[:, 2]) & (t[:, 2] != t[:, 0])
         self.triangles = self.triangles[mask]
         return mask
 
@@ -183,28 +184,27 @@ class Solid(object):
         surface = np.delete(other.surface, duplicates, 0)
         color = np.delete(other.color, duplicates, 0)
 
-        self.mesh = self.mesh + mesh
-        self.material1 = np.concatenate((self.material1, material1))
-        self.material2 = np.concatenate((self.material2, material2))
-        self.surface = np.concatenate((self.surface, surface))
-        self.color = np.concatenate((self.color, color))
-
-        # set properties at interface
+        # set properties at interface before concatenating
         self.material2[mask] = other.material1[0]
         if shared_triangle_surface is not None:
             self.surface[mask] = shared_triangle_surface
         if shared_triangle_color is not None:
             self.color[mask] = shared_triangle_color
 
-    @memoize_method_with_dictionary_arg
+        self.mesh = self.mesh + mesh
+        self.material1 = np.concatenate((self.material1, material1))
+        self.material2 = np.concatenate((self.material2, material2))
+        self.surface = np.concatenate((self.surface, surface))
+        self.color = np.concatenate((self.color, color))
+        self.unique_materials = np.unique(np.concatenate((self.material1, self.material2)))
+        self.unique_surfaces = np.unique(self.surface)
+
     def material1_indices(self, material_lookup):
         return np.fromiter(map(material_lookup.get, self.material1), dtype=np.int32, count=len(self.material1))
 
-    @memoize_method_with_dictionary_arg
     def material2_indices(self, material_lookup):
         return np.fromiter(map(material_lookup.get, self.material2), dtype=np.int32, count=len(self.material2))
 
-    @memoize_method_with_dictionary_arg
     def surface_indices(self, surface_lookup):
         return np.fromiter(map(surface_lookup.get, self.surface), dtype=np.int32, count=len(self.surface))
 

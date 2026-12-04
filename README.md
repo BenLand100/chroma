@@ -1,72 +1,94 @@
-# Chroma: Ultra-fast Photon Monte Carlo
+# Chroma: GPU-Accelerated Optical Photon Monte Carlo
 
-Chroma is a high performance optical photon simulation for particle physics detectors originally written by A. LaTorre and S. Seibert. It tracks individual photons passing through a triangle-mesh detector geometry, simulating standard physics processes like diffuse and specular reflections, refraction, Rayleigh scattering and absorption.
+Chroma is a high-performance optical photon simulation originally developed by A. LaTorre and S. Seibert. It tracks individual photons through arbitrary triangle-mesh geometries on NVIDIA GPUs using CUDA and a bounding volume hierarchy (BVH), simulating reflection, refraction, coherent linear polarization, dispersive group velocity, Rayleigh scattering, bulk absorption/reemission, thin-film complex surfaces, wavelength shifters, scintillators, and dichroic filters.
 
-With the assistance of a CUDA-enabled GPU, Chroma can propagate 2.5 million photons per second in a detector with 29,000 photomultiplier tubes. This is 200x faster than the same simulation with GEANT4.
+For background on Chroma's design and ray-tracing architecture, see the [Chroma whitepaper](doc/source/chroma.pdf) and the original [Bitbucket documentation](https://chroma.bitbucket.io/index.html).
 
-Check out the [Chroma whitepaper](doc/source/chroma.pdf) for information on how Chroma works.
+## Features
 
-Information about the historical development of Chroma can be found at the [bitbucket repository](https://chroma.bitbucket.io/index.html) this repository was forked from.
+- **GPU ray tracing & BVH acceleration**: Propagates tens of millions of optical photons per second on modern NVIDIA GPUs using PyCUDA-compiled CUDA kernels.
+- **Optical physics**:
+  - Dielectric boundaries with algebraic Fresnel reflection/transmission, total internal reflection (TIR), and coherent linear $s$/$p$ polarization projection.
+  - Dispersive transit times using group velocity $v_g = c / (n - \lambda\,\mathrm{d}n/\mathrm{d}\lambda)$.
+  - Specular and cosine-weighted diffuse (Lambertian) reflectors, thin-film complex optical surfaces, wavelength-shifting (WLS) surfaces, and angle/wavelength-dependent dichroic filters.
+  - Bulk absorption, multi-component bulk reemission (wavelength + time CDFs), and polarized Rayleigh scattering.
+- **Flexible geometry & detectors**: Construct triangle meshes procedurally (`chroma.make`), from ASCII/binary `.stl` / `.stl.bz2` files (`chroma.stl`), or from GDML (`chroma.gdml`), and attach photosensitive detector channels with configurable time/charge response (`chroma.detector.Detector`).
+- **Optional particle-physics integrations**: Geant4 particle generation (`chroma.generator`) and CERN ROOT I/O (`chroma.io.root`) are completely optional and not required for optical photon transport.
 
-This repository contains a modified version of Chroma that includes support for wavelength shifters, scintillators, and dichroic filters. 
-This version of Chroma has also been been updated for Python3, Geant4.10.05.p01, and Root 6.18.04, among other things.
+## Requirements & Installation
 
-## Container overview
+### Core requirements (optical photon simulation)
+- NVIDIA GPU + CUDA toolkit (`nvcc` and `libcurand` available in your environment)
+- Python 3
+- `numpy`, `pycuda`, `pytools`
 
-The `installation` directory contains a collection of `Dockerfile`s to build an ubuntu-derived image containing Chroma. This may be a useful reference for other systems. Note that properly linking to boost_python and boost_numpy is nontrivial on systems with both python2 and python3.
+Install in editable mode into a virtual environment:
 
-Containers are great for packaging dependencies, but CUDA throws an additional constraint that the NVIDIA driver version inside the container must match the host NVIDIA driver version that created NVIDIA device nodes. This is because the device nodes created by the host are passed directly to the container. Images will need to be built for each possible driver version, or the `nvidia-docker` project https://github.com/NVIDIA/nvidia-docker must be utilized to automatically synchronize the driver version. Singularity also supports NVIDIA GPUs in a very graceful way, and has other nice features.
+```bash
+pip install -e .
+```
 
-The images pushed to DockerHub are built from the subdirectories in the `installation` directory. `installation/chroma3.deps` was used to build the image `benland100/chroma3:deps` by running `docker build -t benland100/chroma3:deps` and contains all dependencies for chroma except nvidia-drivers, and can be used to build images for particular versions. `installation/chroma.latest` builds an image using the default version of NVIDIA drivers for Ubuntu-20.04 and is pushed to `benland100/chroma3:latest`. The remaining directories create the images `benland100/chroma3:440` and `benland100/chroma3:435` for other common versions of nvidia-drivers. If you need another version for your host machine, you will have to create an analogous `Dockerfile`. Finally the `benland100/chroma3:nvidia` image is built from `chroma3.nvidia` which is derived from `nvidia/cudagl:9.2-devel-ubuntu18.04` and features full CUDA and OpenGL support with `nvidia-docker`.
+### Optional extras
+- `pip install -e .[camera]` — interactive GPU ray-traced viewer (`pygame`)
+- `pip install -e .[server]` — ZeroMQ propagation servers (`pyzmq`)
+- `pip install -e .[gdml]` — GDML geometry import (`gmsh`)
+- `pip install -e .[analysis]` — likelihood/fitting utilities (`uncertainties`, `scipy`)
+- **Geant4** — if `geant4-config` is on `PATH` during `pip install`, the optional C++ extensions (`chroma.generator._g4chroma`, `chroma.generator.mute`) are compiled automatically.
+- **CERN ROOT** — if `ROOT` (PyROOT) is installed, `chroma.io.root` and `chroma.histogram.root` are available.
 
-To get a prebuilt image, run `docker pull benland100/chroma3:[tag]` where tag identifies the image you want. 
+Legacy Docker and Singularity build files are archived in [containers/](containers/README.md).
 
-## Docker usage
+## Quickstart
 
-Connecting the container to the GPU requires either the `nvidia-docker` runtime or passing the GPU device nodes manually to the container. See subsections for details.
+Chroma uses **mm** for length, **ns** for time, and **nm** for wavelength ($c = 299.792458\text{ mm/ns}$).
 
-In general, the containers can be run with `docker run -it benland100/chroma3:[tag]`, but to do something useful, you should mount some host directory containing your analysis code and/or data storage to the container with additional `-v host_path:container_path` flags, and work within those directories. Paths not mounted from the host will not be saved when the container exits. 
+```python
+import numpy as np
+from chroma.detector import Detector
+from chroma.event import Photons
+from chroma.geometry import Material, Solid, Surface
+from chroma.loader import create_geometry_from_obj
+from chroma.make import box
+from chroma.sim import Simulation
 
-Consider adding `--net=host` to your run command and running `jupyter` within the container. The default Python3 environment is setup for Chroma.
+# 1. Define materials and surfaces
+vac = Material('ideal_vacuum')
+vac.set('refractive_index', 1.0)
+vac.set('absorption_length', 1e12)
+vac.set('scattering_length', 1e12)
 
-For running visualizations, you will need to allow the container to access your X11 server. The easiest way to accomplish this is by adding these flags `--net=host -v $HOME/.Xauthority:/root/.Xauthority:rw -e DISPLAY=$DISPLAY` to the docker run command.
+glass = Material('glass')
+glass.set('refractive_index', 1.5)
+glass.set('absorption_length', 1e12)
+glass.set('scattering_length', 1e12)
 
-### With nvidia-docker
+sensor = Surface('sensor')
+sensor.set('detect', 1.0)
 
-This tool must be installed on the host, and adds the `nvidia-docker` command, which modifies the container on the fly to synchronize the NVIDIA drivers in the container with the host. If it is available, it provides full CUDA and OpenGL functionality for simulation and rendering. The `benland100/chroma3:nvidia` image is derived from a base that supports this functionality.
+# 2. Build detector geometry and BVH
+det = Detector(vac)
+det.add_solid(Solid(box(200, 200, 100), glass, vac), displacement=(0, 0, 200))
+det.add_pmt(Solid(box(200, 200, 10), vac, vac, surface=sensor), displacement=(0, 0, 405))
+geo = create_geometry_from_obj(det, update_bvh_cache=False)
 
-On my machine, the minimal docker command to launch a shell is:
+# 3. Create photons and propagate on the GPU
+n = 100_000
+photons = Photons(
+    pos=np.tile([0.0, 0.0, 0.0], (n, 1)).astype(np.float32),
+    dir=np.tile([0.0, 0.0, 1.0], (n, 1)).astype(np.float32),
+    pol=np.tile([1.0, 0.0, 0.0], (n, 1)).astype(np.float32),
+    wavelengths=np.full(n, 450.0, dtype=np.float32),
+)
 
-`nvidia-docker run -it benland100/chroma3:nvidia`
+with Simulation(geo, seed=42) as sim:
+    ev = next(sim.simulate([photons], keep_photons_end=True, keep_flat_hits=True))
+    print(f"Detected hits: {len(ev.flat_hits)} / {n}")
+```
 
-### Without nvidia-docker
+## Running Tests
 
-To use CUDA within a container, the host's NVIDIA device nodes must be passed to the container. This will not enable OpenGL functionality, but is sufficient for running Chroma on machines where `nvidia-docker` is unavailable. To see the required device nodes run `grep /dev/*nvidia*`. Each must be passed to docker with the `--device` flag as shown with `for dev in /dev/*nvidia*; do echo --device $dev:$dev; done`
+Run the full unit test suite (including optical physics, reemission/WLS, BVH, detector/DAQ, PDF, and low-level CUDA math tests; Geant4 and ROOT tests are skipped automatically when those dependencies are not installed):
 
-On my machine, this results in a very concise minimal docker run command:
-
-`docker run --device /dev/nvidia-modeset:/dev/nvidia-modeset --device /dev/nvidia-uvm:/dev/nvidia-uvm --device /dev/nvidia-uvm-tools:/dev/nvidia-uvm-tools --device /dev/nvidia0:/dev/nvidia0 --device /dev/nvidiactl:/dev/nvidiactl -it benland100/chroma3:440`
-
-## Singularity usage
-
-Singularity's `--nv` flag for detecting and synchronizing NVIDIA GPUs and drivers within Singularity containers is very attractive. Singularity is more likely to be supported on large compute clusters, as it does not require root access. It also provides nice features like mounting your home directory in the container and synchronizing aspects of the environment automatically. Fortunately, Singularity can make use of the Docker containers described above.
-
-A Singularity image may be derived from any Chroma Docker image with a simple `Singularity` file as found in `installation/chroma3.nvidia/Singularity`.
-
-The `:nvidia` tagged image used here is likely the best choice, as Singularity's `--nv` flag is designed for the base it was derived from. 
-
-Singularity can then be used to build an image: `sudo singularity build chroma3.simg Singularity`
-
-Running this image is pretty setraightforward. Your home directory will be available within the image, but other directories can be mounted as desired.
-
-`singularity run --nv chroma3.simg`
-
-Visualization with OpenGL and simulation with CUDA will work in this container.
-
-### Test drive
-
-After deploying a container to a GPU-enabled host locally or via SSH with XForwarding enabled, you should be able to run the container and execute 
-
-`chroma-cam @chroma.models.lionsolid`
-
-which should display a GPU-rendered visualization, ensuring everything is working properly.
+```bash
+python -m unittest discover -s test -t .
+```

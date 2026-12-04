@@ -6,19 +6,19 @@
 
 #include "stdio.h"
 
-#define STACK_SIZE 1000
+#define STACK_SIZE 128
 
 /* Tests the intersection between a ray and a node in the bounding volume
    hierarchy. If the ray intersects the bounding volume and `min_distance`
    is less than zero or the distance from `origin` to the intersection is
    less than `min_distance`, return true, else return false. */
 __device__ bool
-intersect_node(const float3 &neg_origin_inv_dir, const float3 &inv_dir,
+intersect_node(const float3 &origin, const float3 &neg_origin_inv_dir, const float3 &inv_dir,
 	       Geometry *g, const Node &node, const float min_distance=-1.0f)
 {
     float distance_to_box;
 
-    if (intersect_box(neg_origin_inv_dir, inv_dir, node.lower, node.upper,
+    if (intersect_box(origin, neg_origin_inv_dir, inv_dir, node.lower, node.upper,
 		      distance_to_box)) {
 	if (min_distance < 0.0f)
 	    return true;
@@ -52,36 +52,29 @@ intersect_mesh(const float3 &origin, const float3& direction, Geometry *g,
     float3 neg_origin_inv_dir = -origin / direction;
     float3 inv_dir = 1.0f / direction;
 
-    if (!intersect_node(neg_origin_inv_dir, inv_dir, g, root, min_distance))
+    if (!intersect_node(origin, neg_origin_inv_dir, inv_dir, g, root, min_distance))
 	return -1;
 
-    unsigned int child_ptr_stack[STACK_SIZE];
-    unsigned int nchild_ptr_stack[STACK_SIZE];
-    child_ptr_stack[0] = root.child;
-    nchild_ptr_stack[0] = root.nchild;
+    uint2 stack[STACK_SIZE];
+    stack[0] = make_uint2(root.child, root.nchild);
 
     int curr = 0;
 
-    unsigned int count = 0;
-    unsigned int tri_count = 0;
-
     while (curr >= 0) {
-	unsigned int first_child = child_ptr_stack[curr];
-	unsigned int nchild = nchild_ptr_stack[curr];
-	curr--;
+	uint2 entry = stack[curr--];
+	unsigned int first_child = entry.x;
+	unsigned int nchild = entry.y;
 
 	for (unsigned int i=first_child; i < first_child + nchild; i++) {
 	    Node node = get_node(g, i);
-	    count++;
 
-	    if (intersect_node(neg_origin_inv_dir, inv_dir, g, node, min_distance)) {
+	    if (intersect_node(origin, neg_origin_inv_dir, inv_dir, g, node, min_distance)) {
 
 		if (node.nchild == 0) { /* leaf node */
 		    // This node wraps a triangle
 
 		    if (node.child != last_hit_triangle) {
 			// Can't hit same triangle twice in a row
-			tri_count++;
 			Triangle t = get_triangle(g, node.child);			
 			if (intersect_triangle(origin, direction, t, distance)) {
 
@@ -95,24 +88,16 @@ intersect_mesh(const float3 &origin, const float3& direction, Geometry *g,
 		    } // if not hitting same triangle as last step
 
 		} else {
-		    curr++;
-		    child_ptr_stack[curr] = node.child;
-		    nchild_ptr_stack[curr] = node.nchild;
+		    if (curr + 1 >= STACK_SIZE) {
+			printf("warning: intersect_mesh() aborted; BVH stack overflow\n");
+			return triangle_index;
+		    }
+		    stack[++curr] = make_uint2(node.child, node.nchild);
 		} // leaf or internal node?
 	    } // hit node?
-	    
-	    if (curr >= STACK_SIZE) {
-	    	printf("warning: intersect_mesh() aborted; node > tail\n");
-	    	break;
-	    }
 	} // loop over children, starting with first_child
 
     } // while nodes on stack
-
-    //if (blockIdx.x == 0 && threadIdx.x == 0) {
-    //  printf("node count: %d\n", count);
-    //  printf("triangle count: %d\n", tri_count);
-    //}
 
     return triangle_index;
 }

@@ -6,7 +6,6 @@ from chroma.tools import profile_if_possible
 def main():
     import optparse
     import sys
-    import imp
     import os
     import inspect
     import numpy as np
@@ -16,12 +15,8 @@ def main():
     from chroma import event
     from chroma import itertoolset
     from chroma import Simulation
-    from chroma.io import root
-    from chroma.rootimport import ROOT
     from chroma.tools import enable_debug_on_crash
     import chroma.loader
-
-    ROOT.gROOT.SetBatch()
 
     from chroma.generator.vertex import constant_particle_gun
 
@@ -78,6 +73,10 @@ def main():
 
     if options.debug:
         enable_debug_on_crash()
+
+    from chroma.io import root
+    from chroma.rootimport import ROOT
+    ROOT.gROOT.SetBatch()
 
     detector = chroma.loader.load_geometry_from_string(args[0])
 
