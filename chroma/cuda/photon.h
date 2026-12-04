@@ -109,12 +109,12 @@ fill_state(State &s, Photon &p, Geometry *g)
     s.surface_index = (surface_byte == 0xFF) ? -1 : (int)surface_byte;
 
     float3 v01 = t.v1 - t.v0;
-    float3 v12 = t.v2 - t.v1;
+    float3 v02 = t.v2 - t.v0;
 
-    s.surface_normal = normalize(cross(v01, v12));
+    float3 geo_normal = normalize(cross(v01, v02));
 
     Material *material1, *material2;
-    if (dot(s.surface_normal,-p.direction) > 0.0f) {
+    if (dot(geo_normal,-p.direction) > 0.0f) {
         // outside to inside
         material1 = g->materials[outer_material_index];
         material2 = g->materials[inner_material_index];
@@ -125,9 +125,43 @@ fill_state(State &s, Photon &p, Geometry *g)
         // inside to outside
         material1 = g->materials[inner_material_index];
         material2 = g->materials[outer_material_index];
-        s.surface_normal = -s.surface_normal;
+        geo_normal = -geo_normal;
 
         s.inside_to_outside = true;
+    }
+
+    s.surface_normal = geo_normal;
+
+    if (g->triangle_normals != NULL) {
+        unsigned int base = (unsigned int)p.last_hit_triangle * 3u;
+        float3 n0 = g->triangle_normals[base];
+        float3 n1 = g->triangle_normals[base + 1u];
+        float3 n2 = g->triangle_normals[base + 2u];
+        if (dot(n0, n0) > 0.0f || dot(n1, n1) > 0.0f || dot(n2, n2) > 0.0f) {
+            float3 hit_pos = p.position + s.distance_to_boundary * p.direction;
+            float3 vp = hit_pos - t.v0;
+            float d00 = dot(v01, v01);
+            float d01 = dot(v01, v02);
+            float d11 = dot(v02, v02);
+            float d20 = dot(vp, v01);
+            float d21 = dot(vp, v02);
+            float denom = d00 * d11 - d01 * d01;
+            if (fabsf(denom) > 0.0f) {
+                float inv_denom = 1.0f / denom;
+                float w1 = fminf(1.0f, fmaxf(0.0f, (d11 * d20 - d01 * d21) * inv_denom));
+                float w2 = fminf(1.0f, fmaxf(0.0f, (d00 * d21 - d01 * d20) * inv_denom));
+                float w0 = fmaxf(0.0f, 1.0f - w1 - w2);
+                float3 n_interp = w0 * n0 + w1 * n1 + w2 * n2;
+                float n_len = norm(n_interp);
+                if (n_len > 1e-6f) {
+                    n_interp /= n_len;
+                    if (dot(n_interp, geo_normal) < 0.0f)
+                        n_interp = -n_interp;
+                    if (dot(n_interp, -p.direction) > 1e-6f)
+                        s.surface_normal = n_interp;
+                }
+            }
+        }
     }
 
     s.refractive_index1 = interp_property(material1, p.wavelength,
@@ -648,6 +682,54 @@ propagate_at_wls(Photon &p, State &s, RNG &rng, Surface *surface, bool use_weigh
 } // propagate_at_wls
 
 
+__device__ int
+refract_at_boundary(Photon &p, State &s)
+{
+    float n1 = s.refractive_index1;
+    float n2 = s.refractive_index2;
+    if (n1 == n2) {
+        p.history |= SURFACE_TRANSMIT;
+        return CONTINUE;
+    }
+
+    float cos_i = fmaxf(0.0f, fminf(1.0f, dot(s.surface_normal, -p.direction)));
+    float eta = n1 / n2;
+    float sin2_i = fmaxf(0.0f, 1.0f - cos_i * cos_i);
+    float sin2_t = eta * eta * sin2_i;
+
+    if (sin2_t >= 1.0f) {
+        p.direction = normalize(p.direction + 2.0f * cos_i * s.surface_normal);
+        p.polarization = normalize(p.polarization - 2.0f * dot(p.polarization, s.surface_normal) * s.surface_normal);
+        p.history |= REFLECT_SPECULAR;
+        return CONTINUE;
+    }
+
+    float cos_t = sqrtf(1.0f - sin2_t);
+    float3 s_vec = cross(p.direction, s.surface_normal);
+    float s_len = norm(s_vec);
+    if (s_len < 1e-6f)
+        s_vec = p.polarization;
+    else
+        s_vec /= s_len;
+    float3 p_in = normalize(cross(s_vec, p.direction));
+    float E_s = dot(p.polarization, s_vec);
+    float E_p = dot(p.polarization, p_in);
+
+    float denom_s = n1 * cos_i + n2 * cos_t;
+    float denom_p = n2 * cos_i + n1 * cos_t;
+    float ts = (denom_s > 0.0f) ? (2.0f * n1 * cos_i) / denom_s : 0.0f;
+    float tp = (denom_p > 0.0f) ? (2.0f * n1 * cos_i) / denom_p : 0.0f;
+
+    float3 d_trans = normalize(eta * p.direction + (eta * cos_i - cos_t) * s.surface_normal);
+    float3 p_trans = normalize(cross(s_vec, d_trans));
+    float3 E_out = (ts * E_s) * s_vec + (tp * E_p) * p_trans;
+    float E_len = norm(E_out);
+    p.direction = d_trans;
+    p.polarization = (E_len > 0.0f) ? (E_out / E_len) : s_vec;
+    p.history |= SURFACE_TRANSMIT;
+    return CONTINUE;
+}
+
 template <typename RNG>
 __noinline__ __device__ int
 propagate_at_dichroic(Photon &p, State &s, RNG &rng, Surface *surface, bool use_weights=false)
@@ -678,6 +760,8 @@ propagate_at_dichroic(Photon &p, State &s, RNG &rng, Surface *surface, bool use_
         return propagate_at_specular_reflector(p, s);
     }
     else if (uniform_sample < transmit_prob+reflect_prob) {
+        if (surface->transmissive)
+            return refract_at_boundary(p, s);
         p.history |= SURFACE_TRANSMIT;
         return PASS;
     }

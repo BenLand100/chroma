@@ -229,20 +229,33 @@ copy_photon_hits(int first_photon, int nphotons, unsigned int detection_state,
 }
 
 	      
+struct AttributionState
+{
+    unsigned int bounce_count;
+    unsigned int stray_count;
+    int stray_solid;
+    unsigned int stray_flags;
+    float3 stray_pos;
+    unsigned long long path_hash;
+};
+
 __device__ __forceinline__ bool
 propagate_one_step(Photon &p, State &s,
 		   unsigned long long rng_seed,
-		   unsigned long long photon_id_offset,
-		   int photon_id,
+		   unsigned long long rng_photon_id,
 		   unsigned int global_step,
 		   int use_weights,
 		   int &local_scatter_first,
 		   float roulette_threshold,
-		   Geometry *g)
+		   Geometry *g,
+		   const unsigned int *solid_ids,
+		   const unsigned int *solid_nominal_masks,
+		   int record_attr,
+		   AttributionState &attr)
 {
     const unsigned int DONE_MASK = NO_HIT | BULK_ABSORB | SURFACE_DETECT | SURFACE_ABSORB | ROULETTE_KILL | NAN_ABORT;
 
-    unsigned long long seq = (((unsigned long long)photon_id + photon_id_offset) << 20) |
+    unsigned long long seq = (rng_photon_id << 20) |
 			     ((unsigned long long)global_step & 0xFFFFFULL);
     curandStatePhilox4_32_10_t rng;
     curand_init(rng_seed, seq, 0ULL, &rng);
@@ -261,6 +274,7 @@ propagate_one_step(Photon &p, State &s,
     if (p.last_hit_triangle == -1)
 	return false;
 
+    int hit_tri = p.last_hit_triangle;
     int command = propagate_to_boundary(p, s, rng, use_weights, local_scatter_first);
     local_scatter_first = 0; // Only use the scatter_first value once
 
@@ -268,14 +282,39 @@ propagate_one_step(Photon &p, State &s,
 	return false;
 
     if (command == PASS) {
+	unsigned int prev_hist = p.history;
+	if (record_attr)
+	    p.history = 0u;
+
 	if (s.surface_index != -1) {
 	    command = propagate_at_surface(p, s, rng, g, use_weights);
-	    if (command == BREAK)
-		return false;
 	}
 	if (command == PASS) {
 	    propagate_at_boundary(p, s, rng);
 	}
+
+	if (record_attr) {
+	    unsigned int step_flags = p.history;
+	    p.history |= prev_hist;
+
+	    attr.bounce_count += 1u;
+	    unsigned int eff = (step_flags == 0u) ? (unsigned int)SURFACE_TRANSMIT : step_flags;
+	    unsigned int sid = (solid_ids != NULL && hit_tri >= 0) ? solid_ids[hit_tri] : 0xFFFFFFFFu;
+	    unsigned long long token = (((unsigned long long)sid) << 32) | (unsigned long long)eff;
+	    attr.path_hash = (attr.path_hash ^ token) * 1099511628211ULL;
+
+	    if (solid_nominal_masks != NULL && sid != 0xFFFFFFFFu) {
+		if ((eff & solid_nominal_masks[sid]) == 0u) {
+		    attr.stray_count += 1u;
+		    attr.stray_solid = (int)sid;
+		    attr.stray_flags = eff;
+		    attr.stray_pos = p.position;
+		}
+	    }
+	}
+
+	if (command == BREAK)
+	    return false;
     }
 
     if (use_weights && roulette_threshold > 0.0f && p.weight < roulette_threshold &&
@@ -295,6 +334,36 @@ propagate_one_step(Photon &p, State &s,
 
 
 __global__ void
+gather_attribution(int first_idx, int nthreads,
+		   const int * __restrict__ indices,
+		   const unsigned int * __restrict__ in_bounce_count,
+		   const unsigned int * __restrict__ in_stray_count,
+		   const int * __restrict__ in_stray_solid,
+		   const unsigned int * __restrict__ in_stray_flags,
+		   const float3 * __restrict__ in_stray_pos,
+		   const unsigned long long * __restrict__ in_path_hash,
+		   unsigned int * __restrict__ out_bounce_count,
+		   unsigned int * __restrict__ out_stray_count,
+		   int * __restrict__ out_stray_solid,
+		   unsigned int * __restrict__ out_stray_flags,
+		   float3 * __restrict__ out_stray_pos,
+		   unsigned long long * __restrict__ out_path_hash)
+{
+    int id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= nthreads)
+	return;
+    int dst = first_idx + id;
+    int src = indices[dst];
+    out_bounce_count[dst] = in_bounce_count[src];
+    out_stray_count[dst] = in_stray_count[src];
+    out_stray_solid[dst] = in_stray_solid[src];
+    out_stray_flags[dst] = in_stray_flags[src];
+    out_stray_pos[dst] = in_stray_pos[src];
+    out_path_hash[dst] = in_path_hash[src];
+}
+
+
+__global__ void
 propagate(int first_photon, int nthreads, unsigned int * __restrict__ input_queue,
 	  unsigned int * __restrict__ output_queue,
 	  unsigned long long rng_seed, unsigned long long photon_id_offset,
@@ -305,7 +374,16 @@ propagate(int first_photon, int nthreads, unsigned int * __restrict__ input_queu
 	  int * __restrict__ last_hit_triangles, float * __restrict__ weights, unsigned int * __restrict__ evidx,
 	  int max_steps, int use_weights, int scatter_first,
 	  float roulette_threshold,
-	  Geometry *g)
+	  Geometry *g,
+	  const unsigned long long * __restrict__ rng_photon_ids,
+	  const unsigned int * __restrict__ solid_ids,
+	  const unsigned int * __restrict__ solid_nominal_masks,
+	  unsigned int * __restrict__ attr_bounce_count,
+	  unsigned int * __restrict__ attr_stray_count,
+	  int * __restrict__ attr_stray_solid,
+	  unsigned int * __restrict__ attr_stray_flags,
+	  float3 * __restrict__ attr_stray_pos,
+	  unsigned long long * __restrict__ attr_path_hash)
 {
     __shared__ Geometry sg;
 
@@ -342,6 +420,21 @@ propagate(int first_photon, int nthreads, unsigned int * __restrict__ input_queu
     if (p.history & DONE_MASK)
 	return;
 
+    int record_attr = (attr_bounce_count != NULL) ? 1 : 0;
+    AttributionState attr;
+    if (record_attr) {
+	attr.bounce_count = attr_bounce_count[photon_id];
+	attr.stray_count = attr_stray_count[photon_id];
+	attr.stray_solid = attr_stray_solid[photon_id];
+	attr.stray_flags = attr_stray_flags[photon_id];
+	attr.stray_pos = attr_stray_pos[photon_id];
+	attr.path_hash = attr_path_hash[photon_id];
+    }
+
+    unsigned long long rng_pid = (rng_photon_ids != NULL)
+	? rng_photon_ids[photon_id]
+	: ((unsigned long long)photon_id + photon_id_offset);
+
     State s;
 
     int steps = 0;
@@ -349,9 +442,11 @@ propagate(int first_photon, int nthreads, unsigned int * __restrict__ input_queu
 	unsigned int global_step = step_offset + (unsigned int)steps;
 	steps++;
 
-	if (!propagate_one_step(p, s, rng_seed, photon_id_offset, photon_id,
+	if (!propagate_one_step(p, s, rng_seed, rng_pid,
 				global_step, use_weights, scatter_first,
-				roulette_threshold, g))
+				roulette_threshold, g,
+				solid_ids, solid_nominal_masks,
+				record_attr, attr))
 	    break;
     } // while (steps < max_steps)
 
@@ -364,6 +459,14 @@ propagate(int first_photon, int nthreads, unsigned int * __restrict__ input_queu
     last_hit_triangles[photon_id] = p.last_hit_triangle;
     weights[photon_id] = p.weight;
     evidx[photon_id] = p.evidx;
+    if (record_attr) {
+	attr_bounce_count[photon_id] = attr.bounce_count;
+	attr_stray_count[photon_id] = attr.stray_count;
+	attr_stray_solid[photon_id] = attr.stray_solid;
+	attr_stray_flags[photon_id] = attr.stray_flags;
+	attr_stray_pos[photon_id] = attr.stray_pos;
+	attr_path_hash[photon_id] = attr.path_hash;
+    }
 
     // Not done, put photon in output queue
     if ((p.history & DONE_MASK) == 0) {
@@ -384,7 +487,15 @@ propagate_persistent(int nphotons, int true_nphotons, int ncopies,
 		     int * __restrict__ last_hit_triangles, float * __restrict__ weights,
 		     int max_steps, int use_weights, int scatter_first,
 		     float roulette_threshold,
-		     Geometry *g)
+		     Geometry *g,
+		     const unsigned int * __restrict__ solid_ids,
+		     const unsigned int * __restrict__ solid_nominal_masks,
+		     unsigned int * __restrict__ attr_bounce_count,
+		     unsigned int * __restrict__ attr_stray_count,
+		     int * __restrict__ attr_stray_solid,
+		     unsigned int * __restrict__ attr_stray_flags,
+		     float3 * __restrict__ attr_stray_pos,
+		     unsigned long long * __restrict__ attr_path_hash)
 {
     __shared__ Geometry sg;
 
@@ -398,6 +509,7 @@ propagate_persistent(int nphotons, int true_nphotons, int ncopies,
     const unsigned int DONE_MASK = NO_HIT | BULK_ABSORB | SURFACE_DETECT | SURFACE_ABSORB | ROULETTE_KILL | NAN_ABORT;
     const unsigned int full_mask = 0xFFFFFFFFu;
     const int lane = threadIdx.x & 31;
+    const int record_attr = (attr_bounce_count != NULL) ? 1 : 0;
 
     unsigned int *next_photon = counters;
     unsigned int *aborted_flag = counters + 1;
@@ -410,6 +522,7 @@ propagate_persistent(int nphotons, int true_nphotons, int ncopies,
 
     Photon p;
     State s;
+    AttributionState attr;
 
     while (true) {
 	// Refill all idle lanes in this warp from the global work queue until
@@ -464,6 +577,14 @@ propagate_persistent(int nphotons, int true_nphotons, int ncopies,
 			p.history = hist;
 			p.weight = weights[photon_id];
 			p.evidx = 0u;
+			if (record_attr) {
+			    attr.bounce_count = attr_bounce_count[photon_id];
+			    attr.stray_count = attr_stray_count[photon_id];
+			    attr.stray_solid = attr_stray_solid[photon_id];
+			    attr.stray_flags = attr_stray_flags[photon_id];
+			    attr.stray_pos = attr_stray_pos[photon_id];
+			    attr.path_hash = attr_path_hash[photon_id];
+			}
 			steps = 0;
 			local_scatter_first = scatter_first;
 			has_photon = true;
@@ -479,9 +600,12 @@ propagate_persistent(int nphotons, int true_nphotons, int ncopies,
 	    unsigned int global_step = step_offset + (unsigned int)steps;
 	    steps++;
 
-	    bool alive = propagate_one_step(p, s, rng_seed, photon_id_offset, photon_id,
+	    bool alive = propagate_one_step(p, s, rng_seed,
+					    (unsigned long long)photon_id + photon_id_offset,
 					    global_step, use_weights, local_scatter_first,
-					    roulette_threshold, g);
+					    roulette_threshold, g,
+					    solid_ids, solid_nominal_masks,
+					    record_attr, attr);
 
 	    if (!alive || steps >= max_steps) {
 		positions[photon_id] = p.position;
@@ -492,6 +616,14 @@ propagate_persistent(int nphotons, int true_nphotons, int ncopies,
 		histories[photon_id] = p.history;
 		last_hit_triangles[photon_id] = p.last_hit_triangle;
 		weights[photon_id] = p.weight;
+		if (record_attr) {
+		    attr_bounce_count[photon_id] = attr.bounce_count;
+		    attr_stray_count[photon_id] = attr.stray_count;
+		    attr_stray_solid[photon_id] = attr.stray_solid;
+		    attr_stray_flags[photon_id] = attr.stray_flags;
+		    attr_stray_pos[photon_id] = attr.stray_pos;
+		    attr_path_hash[photon_id] = attr.path_hash;
+		}
 		if (p.history & (unsigned int)NAN_ABORT)
 		    atomicOr(aborted_flag, 1u);
 		has_photon = false;

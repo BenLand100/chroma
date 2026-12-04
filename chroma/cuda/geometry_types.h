@@ -78,6 +78,7 @@ struct Geometry
     Surface **surfaces;
     float4 *sah_nodes;
     unsigned int *tri_order;
+    float3 *triangle_normals;
     float3 world_origin;
     float world_scale;
     int nprimary_nodes;

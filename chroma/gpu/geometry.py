@@ -371,6 +371,15 @@ class GPUGeometry(object):
             self.vertices = ga.to_gpu(self.vertices)
             logger.info('Optimization: Sufficient memory to move vertices onto GPU')
 
+        tri_normals_arr = getattr(geometry.mesh, 'triangle_normals', None)
+        if tri_normals_arr is not None:
+            flat_normals = np.ascontiguousarray(tri_normals_arr, dtype=np.float32).reshape(-1, 3)
+            self.triangle_normals = ga.to_gpu(to_float3(flat_normals))
+            triangle_normals_ptr = self.triangle_normals
+        else:
+            self.triangle_normals = None
+            triangle_normals_ptr = np.uint64(0)
+
         self.gpudata = make_gpu_struct(geometry_struct_size,
                                        [Mapped(self.vertices), 
                                         Mapped(self.triangles),
@@ -382,6 +391,7 @@ class GPUGeometry(object):
                                         self.surface_pointer_array,
                                         sah_nodes_ptr,
                                         tri_order_ptr,
+                                        triangle_normals_ptr,
                                         self.world_origin,
                                         self.world_scale,
                                         nprimary_nodes])

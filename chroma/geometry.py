@@ -18,7 +18,7 @@ standard_wavelengths = np.arange(60, 1000, 5).astype(np.float32)
 
 class Mesh(object):
     "Triangle mesh object."
-    def __init__(self, vertices, triangles, remove_duplicate_vertices=False, round=True, remove_null_triangles=True):
+    def __init__(self, vertices, triangles, remove_duplicate_vertices=False, round=True, remove_null_triangles=True, normals=None):
         vertices = np.asarray(vertices, dtype=np.float32)
         triangles = np.asarray(triangles, dtype=np.int32)
 
@@ -37,6 +37,19 @@ class Mesh(object):
 
         self.vertices = vertices
         self.triangles = triangles
+        if normals is None:
+            self.triangle_normals = None
+        else:
+            normals = np.asarray(normals, dtype=np.float32)
+            if normals.shape == (len(vertices), 3):
+                self.triangle_normals = np.ascontiguousarray(normals[triangles], dtype=np.float32)
+            elif normals.shape == (len(triangles), 3, 3):
+                self.triangle_normals = np.ascontiguousarray(normals, dtype=np.float32)
+            else:
+                raise ValueError(
+                    'normals must have shape (%d, 3) or (%d, 3, 3), got %s'
+                    % (len(vertices), len(triangles), normals.shape)
+                )
         if len(self.vertices) == 0:
             logger.warning("Generated mesh has no vertices.")
         if len(self.triangles) == 0:
@@ -77,6 +90,8 @@ class Mesh(object):
         t = self.triangles
         mask = (t[:, 0] != t[:, 1]) & (t[:, 1] != t[:, 2]) & (t[:, 2] != t[:, 0])
         self.triangles = self.triangles[mask]
+        if self.triangle_normals is not None:
+            self.triangle_normals = self.triangle_normals[mask]
         return mask
 
     def assemble(self, key=slice(None), group=True):
@@ -101,13 +116,33 @@ class Mesh(object):
         return self.vertices[vertex_indices]
 
     def __add__(self, other):
-        return Mesh(np.concatenate((self.vertices, other.vertices)), np.concatenate((self.triangles, other.triangles + len(self.vertices))))
+        if self.triangle_normals is None and other.triangle_normals is None:
+            normals = None
+        else:
+            n1 = (
+                self.triangle_normals
+                if self.triangle_normals is not None
+                else np.zeros((len(self.triangles), 3, 3), dtype=np.float32)
+            )
+            n2 = (
+                other.triangle_normals
+                if other.triangle_normals is not None
+                else np.zeros((len(other.triangles), 3, 3), dtype=np.float32)
+            )
+            normals = np.concatenate((n1, n2), axis=0)
+        return Mesh(
+            np.concatenate((self.vertices, other.vertices)),
+            np.concatenate((self.triangles, other.triangles + len(self.vertices))),
+            normals=normals,
+        )
 
     def md5(self):
         '''Return the MD5 hash of the vertices and triangles in this mesh as a 
         hexidecimal string.'''
         checksum = md5(self.vertices)
         checksum.update(self.triangles)
+        if self.triangle_normals is not None:
+            checksum.update(self.triangle_normals)
         return checksum.hexdigest()
 
 def silly_unique(arr):
@@ -349,13 +384,27 @@ class Geometry(object):
         logger.info('  vertices:  %d' % len(vertices))
 
 
+        has_normals = any(
+            getattr(solid.mesh, 'triangle_normals', None) is not None
+            for solid in self.solids
+        )
+        triangle_normals = (
+            np.zeros((nt[-1], 3, 3), dtype=np.float32) if has_normals else None
+        )
+
         for i, solid in enumerate(self.solids):
             vertices[nv[i]:nv[i+1]] = \
                 np.inner(solid.mesh.vertices, self.solid_rotations[i]) + self.solid_displacements[i]
             triangles[nt[i]:nt[i+1]] = solid.mesh.triangles + nv[i]
+            if has_normals and getattr(solid.mesh, 'triangle_normals', None) is not None:
+                rot_n = np.inner(solid.mesh.triangle_normals, self.solid_rotations[i])
+                lengths = np.linalg.norm(rot_n, axis=-1, keepdims=True)
+                nonzero = lengths > 0.0
+                rot_n = np.where(nonzero, rot_n / np.where(nonzero, lengths, 1.0), 0.0)
+                triangle_normals[nt[i]:nt[i+1]] = rot_n.astype(np.float32)
 
         # Different solids are very unlikely to share vertices, so this goes much faster
-        self.mesh = Mesh(vertices, triangles, remove_duplicate_vertices=True, remove_null_triangles=False)
+        self.mesh = Mesh(vertices, triangles, remove_duplicate_vertices=True, remove_null_triangles=False, normals=triangle_normals)
 
         self.colors = np.concatenate([solid.color for solid in self.solids])
 

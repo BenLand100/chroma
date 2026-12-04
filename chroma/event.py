@@ -280,6 +280,49 @@ class Channels(object):
         else:
             return self.hit.nonzero()[0], self.t[self.hit], self.q[self.hit]
 
+class PathAttribution(object):
+    """Per-photon path summary and stray-light / ghost attribution."""
+    def __init__(self, bounce_count=None, stray_count=None, stray_solid=None,
+                 stray_flags=None, stray_pos=None, path_hash=None):
+        if bounce_count is None:
+            n = 0
+            self.bounce_count = np.empty(0, dtype=np.uint32)
+            self.stray_count = np.empty(0, dtype=np.uint32)
+            self.stray_solid = np.empty(0, dtype=np.int32)
+            self.stray_flags = np.empty(0, dtype=np.uint32)
+            self.stray_pos = np.empty((0, 3), dtype=np.float32)
+            self.path_hash = np.empty(0, dtype=np.uint64)
+        else:
+            self.bounce_count = np.asarray(bounce_count, dtype=np.uint32)
+            n = len(self.bounce_count)
+            self.stray_count = np.zeros(n, dtype=np.uint32) if stray_count is None else np.asarray(stray_count, dtype=np.uint32)
+            self.stray_solid = np.full(n, -1, dtype=np.int32) if stray_solid is None else np.asarray(stray_solid, dtype=np.int32)
+            self.stray_flags = np.zeros(n, dtype=np.uint32) if stray_flags is None else np.asarray(stray_flags, dtype=np.uint32)
+            self.stray_pos = np.zeros((n, 3), dtype=np.float32) if stray_pos is None else np.asarray(stray_pos, dtype=np.float32)
+            self.path_hash = np.zeros(n, dtype=np.uint64) if path_hash is None else np.asarray(path_hash, dtype=np.uint64)
+
+    @property
+    def is_direct(self):
+        return self.stray_count == 0
+
+    @property
+    def is_indirect(self):
+        return self.stray_count > 0
+
+    def __len__(self):
+        return len(self.bounce_count)
+
+    def __getitem__(self, key):
+        return PathAttribution(
+            bounce_count=self.bounce_count[key],
+            stray_count=self.stray_count[key],
+            stray_solid=self.stray_solid[key],
+            stray_flags=self.stray_flags[key],
+            stray_pos=self.stray_pos[key],
+            path_hash=self.path_hash[key],
+        )
+
+
 class Event(object):
     def __init__(self, id=0, vertices=None, photons_beg=None, photons_end=None, photon_tracks=None, photon_parent_trackids=None, hits=None, flat_hits=None, channels=None):
         '''Create an event.

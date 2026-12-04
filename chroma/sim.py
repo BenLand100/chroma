@@ -47,7 +47,7 @@ def pick_seed():
 
 class Simulation(object):
     def __init__(self, detector, seed=None, cuda_device=None, particle_tracking=False, photon_tracking=False,
-                 geant4_processes=0, nthreads_per_block=64, max_blocks=1024):
+                 geant4_processes=0, nthreads_per_block=64, max_blocks=1024, wavelengths=None):
         self.context = None
         self.detector = detector
 
@@ -72,12 +72,12 @@ class Simulation(object):
         self.context = gpu.create_cuda_context(cuda_device)
 
         if hasattr(detector, 'num_channels'):
-            self.gpu_geometry = gpu.GPUDetector(detector)
+            self.gpu_geometry = gpu.GPUDetector(detector, wavelengths=wavelengths)
             self.gpu_daq = gpu.GPUDaq(self.gpu_geometry)
             self.gpu_pdf = gpu.GPUPDF()
             self.gpu_pdf_kernel = gpu.GPUKernelPDF()
         else:
-            self.gpu_geometry = gpu.GPUGeometry(detector)
+            self.gpu_geometry = gpu.GPUGeometry(detector, wavelengths=wavelengths)
 
         self.rng_states = gpu.get_rng_states(self.nthreads_per_block*self.max_blocks, seed=self.seed)
         self._photon_id_offset = 0
@@ -129,7 +129,7 @@ class Simulation(object):
             iterable = self.photon_generator.generate_events(iterable)
         return iterable
 
-    def _simulate_batch(self,batch_events,keep_photons_beg=False,keep_photons_end=False,keep_hits=True,keep_flat_hits=True,run_daq=False, max_steps=100, use_weights=False, roulette_threshold=0.0, verbose=False):
+    def _simulate_batch(self,batch_events,keep_photons_beg=False,keep_photons_end=False,keep_hits=True,keep_flat_hits=True,run_daq=False, max_steps=100, use_weights=False, roulette_threshold=0.0, verbose=False, record_attribution=False, solid_nominal_masks=None):
         '''Assumes batch_events is a list of Event objects.
            
            Yields the fully formed events. Do not call directly.'''
@@ -150,14 +150,18 @@ class Simulation(object):
         if verbose:
             print('GPU copy took %0.2f s' % (t_copy_end-t_copy_start))
         
+        batch_photon_id_offset = self._photon_id_offset
+        want_attr = bool(record_attribution or solid_nominal_masks is not None)
         t_prop_start = timer()
         tracking = gpu_photons.propagate(self.gpu_geometry, self.rng_states,
                               nthreads_per_block=self.nthreads_per_block,
                               max_blocks=self.max_blocks,
                               max_steps=max_steps, use_weights=use_weights,
                               track=self.photon_tracking,
-                              seed=self.seed, photon_id_offset=self._photon_id_offset,
-                              roulette_threshold=roulette_threshold)
+                              seed=self.seed, photon_id_offset=batch_photon_id_offset,
+                              roulette_threshold=roulette_threshold,
+                              record_attribution=want_attr,
+                              solid_nominal_masks=solid_nominal_masks)
         self._photon_id_offset += total_photons
             
         t_prop_end = timer()
@@ -170,6 +174,8 @@ class Simulation(object):
 
         if keep_photons_end:
             batch_photons_end = gpu_photons.get()
+            if want_attr:
+                batch_photons_attr = gpu_photons.get_attribution()
             
         has_channels = hasattr(self.detector, 'num_channels')
         if has_channels and (keep_hits or keep_flat_hits):
@@ -179,10 +185,14 @@ class Simulation(object):
                 batch_hits_sorted = batch_hits[ev_order]
                 ev_starts = np.searchsorted(batch_hits_sorted.evidx, np.arange(len(batch_events), dtype=np.uint32), side='left')
                 ev_ends = np.searchsorted(batch_hits_sorted.evidx, np.arange(len(batch_events), dtype=np.uint32), side='right')
+                if want_attr:
+                    batch_hits_attr_sorted = gpu_photons.get_attribution(indices=batch_hits_sorted.index)
             else:
                 batch_hits_sorted = batch_hits
                 ev_starts = np.zeros(len(batch_events), dtype=np.int64)
                 ev_ends = np.zeros(len(batch_events), dtype=np.int64)
+                if want_attr:
+                    batch_hits_attr_sorted = event.PathAttribution()
 
         if self.photon_tracking:
             step_photon_ids, step_photons_list = tracking
@@ -197,6 +207,7 @@ class Simulation(object):
                 sorted_step_photons = event.Photons()
 
         for i,(batch_ev,(start_photon,end_photon)) in enumerate(zip(batch_events,zip(batch_bounds[:-1],batch_bounds[1:]))):
+            batch_ev.photon_id_offset = int(batch_photon_id_offset + start_photon)
                     
             if not keep_photons_beg:
                 batch_ev.photons_beg = None
@@ -216,6 +227,8 @@ class Simulation(object):
 
             if keep_photons_end:
                 batch_ev.photons_end = batch_photons_end[start_photon:end_photon]
+                if want_attr:
+                    batch_ev.photons_attribution = batch_photons_attr[start_photon:end_photon]
                         
             if has_channels and (keep_hits or keep_flat_hits):
                 ev_hits = batch_hits_sorted[ev_starts[i]:ev_ends[i]]
@@ -235,6 +248,8 @@ class Simulation(object):
                         batch_ev.hits = {}
                 if keep_flat_hits:
                     batch_ev.flat_hits = ev_hits
+                    if want_attr:
+                        batch_ev.flat_hits_attribution = batch_hits_attr_sorted[ev_starts[i]:ev_ends[i]]
                     
                         
             if hasattr(self, 'gpu_daq') and run_daq:
@@ -301,6 +316,9 @@ class Simulation(object):
         if not keep_photons_beg:
             for ev in batch_events:
                 ev.photons_beg = None
+
+        for ev, start_photon in zip(batch_events, batch_bounds[:-1]):
+            ev.photon_id_offset = int(self._photon_id_offset + start_photon)
 
         gpu_photons.propagate(
             self.gpu_geometry, self.rng_states,
@@ -437,14 +455,16 @@ class Simulation(object):
     def simulate(self, iterable, keep_photons_beg=False, keep_photons_end=False,
                  keep_hits=True, keep_flat_hits=True, run_daq=False, max_steps=1000,
                  photons_per_batch=1000000, use_weights=False, roulette_threshold=0.0,
-                 pipeline=True):
+                 pipeline=True, record_attribution=False, solid_nominal_masks=None):
         iterable = self._prepare_events(iterable)
         batches = self._batches(iterable, photons_per_batch)
 
+        want_attr = bool(record_attribution or solid_nominal_masks is not None)
         can_pipeline = (
             pipeline
             and not self.photon_tracking
             and not run_daq
+            and not want_attr
             and self.nthreads_per_block >= 32
             and (self.nthreads_per_block % 32 == 0)
         )
@@ -465,7 +485,59 @@ class Simulation(object):
                                             keep_flat_hits=keep_flat_hits,
                                             run_daq=run_daq, max_steps=max_steps,
                                             use_weights=use_weights,
-                                            roulette_threshold=roulette_threshold)
+                                            roulette_threshold=roulette_threshold,
+                                            record_attribution=want_attr,
+                                            solid_nominal_masks=solid_nominal_masks)
+
+    def replay_tracks(self, photons_beg, indices, max_steps=1000,
+                      use_weights=False, roulette_threshold=0.0,
+                      photon_id_offset=0):
+        """Deterministically replay full step-by-step 3D tracks for a selected
+        subset of photons from an earlier run.
+
+        Uses each photon's exact original Philox-4x32-10 RNG ID
+        (``photon_id_offset + index``) so trajectories match the original
+        simulation bit-for-bit without re-simulating the entire batch.
+        """
+        idx_arr = np.asarray(indices, dtype=np.int64).reshape(-1)
+        if len(idx_arr) == 0:
+            return []
+
+        if isinstance(photons_beg, gpu.GPUPhotons):
+            photons_host = photons_beg.get()
+        else:
+            photons_host = photons_beg
+        subset = photons_host[idx_arr]
+
+        rng_ids = idx_arr.astype(np.uint64) + np.uint64(photon_id_offset)
+        gpu_photons = gpu.GPUPhotons(
+            subset, copy_triangles=False, copy_weights=use_weights)
+        step_photon_ids, step_photons_list = gpu_photons.propagate(
+            self.gpu_geometry, self.rng_states,
+            nthreads_per_block=self.nthreads_per_block,
+            max_blocks=self.max_blocks,
+            max_steps=max_steps,
+            use_weights=use_weights,
+            track=True,
+            seed=self.seed,
+            roulette_threshold=roulette_threshold,
+            rng_photon_ids=rng_ids)
+
+        if len(step_photon_ids) == 0:
+            return [event.Photons() for _ in range(len(idx_arr))]
+
+        all_ids = np.concatenate(step_photon_ids)
+        all_step_photons = event.Photons.join(step_photons_list)
+        track_order = np.argsort(all_ids, kind='mergesort')
+        sorted_ids = all_ids[track_order]
+        sorted_step_photons = all_step_photons[track_order]
+        p_ids = np.arange(len(idx_arr), dtype=sorted_ids.dtype)
+        t_starts = np.searchsorted(sorted_ids, p_ids, side='left')
+        t_ends = np.searchsorted(sorted_ids, p_ids, side='right')
+        return [
+            sorted_step_photons[s:e] if e > s else event.Photons()
+            for s, e in zip(t_starts, t_ends)
+        ]
 
     def create_pdf(self, iterable, tbins, trange, qbins, qrange, nreps=1):
         """Returns tuple: 1D array of channel hit counts, 3D array of

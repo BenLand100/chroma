@@ -350,3 +350,61 @@ class TestGPUSourcesAndPipeline(unittest.TestCase):
             self.assertEqual(set(ev_s.hits.keys()), set(ev_p.hits.keys()))
             for ch in ev_s.hits:
                 _assert_photons_equal(self, ev_s.hits[ch], ev_p.hits[ch], sort_by_index=True)
+
+    def test_star_field_and_flat_field_sources(self):
+        with Simulation(self.detector, seed=101):
+            # 1) Multi-star collimated field with unequal fluxes and per-star wavelengths
+            angles = np.deg2rad([[0.0, 0.0], [1.0, 0.0], [-0.5, 0.8]])
+            fluxes = [0.5, 0.3, 0.2]
+            star_wls = [450.0, 550.0, 656.3]
+            sf = sources.collimated_star_field(
+                60000,
+                origin=[0.0, 0.0, 800.0],
+                axis=[0.0, 0.0, -1.0],
+                radius=100.0,
+                inner_radius=35.0,
+                field_angles=angles,
+                fluxes=fluxes,
+                star_wavelengths=star_wls,
+                seed=42,
+            ).get()
+
+            # Check aperture bounds
+            r = np.hypot(sf.pos[:, 0], sf.pos[:, 1])
+            self.assertTrue(np.all(np.abs(sf.pos[:, 2] - 800.0) < 1e-4))
+            self.assertTrue(np.all((r >= 35.0 - 1e-3) & (r <= 100.0 + 1e-3)))
+            # Check flux ratios via per-star wavelengths
+            for wl, frac in zip(star_wls, fluxes):
+                obs = np.mean(np.isclose(sf.wavelengths, wl, atol=1e-2))
+                self.assertAlmostEqual(obs, frac, delta=0.015)
+            # Check unit direction & perpendicular polarization
+            np.testing.assert_allclose(np.linalg.norm(sf.dir, axis=1), 1.0, atol=1e-5)
+            np.testing.assert_allclose(np.sum(sf.dir * sf.pol, axis=1), 0.0, atol=1e-5)
+
+            # 2) Flat-field Lambertian annular cone + tabulated spectrum
+            spec_wls = np.array([400.0, 500.0, 600.0, 700.0], dtype=np.float32)
+            # Strongly weighted toward 600-700 nm
+            spec_wts = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float32)
+            min_ang = np.deg2rad(5.0)
+            max_ang = np.deg2rad(20.0)
+            ff = sources.flat_field_aperture(
+                50000,
+                origin=[0.0, 0.0, 800.0],
+                axis=[0.0, 0.0, -1.0],
+                radius=100.0,
+                min_half_angle=min_ang,
+                half_angle=max_ang,
+                lambertian=True,
+                spectrum=(spec_wls, spec_wts),
+                seed=43,
+            ).get()
+
+            cos_th = -ff.dir[:, 2]
+            th = np.arccos(np.clip(cos_th, -1.0, 1.0))
+            self.assertTrue(np.all((th >= min_ang - 1e-3) & (th <= max_ang + 1e-3)))
+            # Lambertian mean of sin^2(theta) is midpoint of [sin^2(min), sin^2(max)]
+            expected_mean_sin2 = 0.5 * (np.sin(min_ang) ** 2 + np.sin(max_ang) ** 2)
+            self.assertAlmostEqual(float(np.mean(np.sin(th) ** 2)), expected_mean_sin2, delta=0.002)
+            # Spectrum check: all wavelengths must fall in [500, 700], mean > 615 nm
+            self.assertTrue(np.all((ff.wavelengths >= 500.0 - 1e-3) & (ff.wavelengths <= 700.0 + 1e-3)))
+            self.assertGreater(float(np.mean(ff.wavelengths)), 615.0)

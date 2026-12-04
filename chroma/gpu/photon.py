@@ -621,7 +621,9 @@ class GPUPhotons(object):
                   scatter_first=0, track=False, seed=None,
                   photon_id_offset=0, step_offset=None,
                   roulette_threshold=0.0, persistent=True,
-                  stream=None, check_abort=True):
+                  stream=None, check_abort=True,
+                  record_attribution=False, solid_nominal_masks=None,
+                  rng_photon_ids=None):
         """Propagate photons on GPU to termination or max_steps, whichever
         comes first.
 
@@ -665,6 +667,58 @@ class GPUPhotons(object):
         base_step = self._steps_propagated if step_offset is None else int(step_offset)
         propagate_funcs = GPUFuncs(get_cu_module('propagate.cu', options=gpu_geometry.cuda_options))
 
+        if solid_nominal_masks is not None:
+            record_attribution = True
+
+        if record_attribution:
+            attr = getattr(self, '_attribution', None)
+            if attr is None or base_step == 0:
+                attr = {
+                    'bounce_count': ga.zeros(shape=nphotons, dtype=np.uint32),
+                    'stray_count': ga.zeros(shape=nphotons, dtype=np.uint32),
+                    'stray_solid': ga.empty(shape=nphotons, dtype=np.int32),
+                    'stray_flags': ga.zeros(shape=nphotons, dtype=np.uint32),
+                    'stray_pos': ga.zeros(shape=nphotons, dtype=ga.vec.float3),
+                    'path_hash': ga.empty(shape=nphotons, dtype=np.uint64),
+                }
+                _memset_d32(attr['stray_solid'], _INT32_NEG_ONE_BITS, nphotons, stream=stream)
+                fnv_basis = np.full(nphotons, np.uint64(14695981039346656037), dtype=np.uint64)
+                if stream is not None:
+                    cuda.memcpy_htod_async(int(attr['path_hash'].gpudata), fnv_basis, stream)
+                else:
+                    attr['path_hash'].set(fnv_basis)
+                self._attribution = attr
+            solid_ids_arg = gpu_geometry.solid_id_map
+            if solid_nominal_masks is not None:
+                if isinstance(solid_nominal_masks, ga.GPUArray):
+                    solid_masks_gpu = solid_nominal_masks
+                else:
+                    solid_masks_gpu = ga.to_gpu(np.ascontiguousarray(solid_nominal_masks, dtype=np.uint32))
+                solid_masks_arg = solid_masks_gpu
+            else:
+                solid_masks_gpu = None
+                solid_masks_arg = np.uint64(0)
+            attr_args = (
+                solid_ids_arg, solid_masks_arg,
+                attr['bounce_count'], attr['stray_count'], attr['stray_solid'],
+                attr['stray_flags'], attr['stray_pos'], attr['path_hash'],
+            )
+        else:
+            solid_masks_gpu = None
+            null_ptr = np.uint64(0)
+            attr_args = (null_ptr, null_ptr, null_ptr, null_ptr, null_ptr, null_ptr, null_ptr, null_ptr)
+
+        if rng_photon_ids is not None:
+            if isinstance(rng_photon_ids, ga.GPUArray):
+                rng_ids_gpu = rng_photon_ids
+            else:
+                rng_ids_gpu = ga.to_gpu(np.ascontiguousarray(rng_photon_ids, dtype=np.uint64))
+            rng_ids_arg = rng_ids_gpu
+            persistent = False
+        else:
+            rng_ids_gpu = None
+            rng_ids_arg = np.uint64(0)
+
         if persistent and not track and nthreads_per_block >= 32 and (nthreads_per_block % 32 == 0):
             func = propagate_funcs.propagate_persistent
             dev = cuda.Context.get_device()
@@ -701,6 +755,7 @@ class GPUPhotons(object):
                 np.int32(max_steps), np.int32(use_weights), np.int32(scatter_first),
                 np.float32(roulette_threshold),
                 gpu_geometry.gpudata,
+                *attr_args,
                 block=(nthreads_per_block, 1, 1), grid=(grid_blocks, 1),
                 stream=stream)
 
@@ -751,6 +806,8 @@ class GPUPhotons(object):
                     np.int32(nsteps), np.int32(use_weights), np.int32(scatter_first),
                     np.float32(roulette_threshold),
                     gpu_geometry.gpudata,
+                    rng_ids_arg,
+                    *attr_args,
                     block=(nthreads_per_block,1,1), grid=(blocks, 1))
             
             if track: #save the next step for all photons in the input queue
@@ -779,6 +836,58 @@ class GPUPhotons(object):
         
         if track:
             return step_photon_ids,step_photons
+
+    def get_attribution(self, indices=None, nthreads_per_block=64, max_blocks=1024):
+        """Return a :class:`chroma.event.PathAttribution` recorded during propagation.
+
+        If ``indices`` is provided (1D array of photon indices), only those
+        photons' attribution records are gathered on GPU before D2H transfer.
+        """
+        attr = getattr(self, '_attribution', None)
+        if attr is None:
+            return None
+        if indices is None:
+            pos = attr['stray_pos'].get().view(np.float32).reshape((-1, 3))
+            return event.PathAttribution(
+                bounce_count=attr['bounce_count'].get(),
+                stray_count=attr['stray_count'].get(),
+                stray_solid=attr['stray_solid'].get(),
+                stray_flags=attr['stray_flags'].get(),
+                stray_pos=pos,
+                path_hash=attr['path_hash'].get(),
+            )
+
+        idx_arr = np.ascontiguousarray(indices, dtype=np.int32).reshape(-1)
+        m = len(idx_arr)
+        if m == 0:
+            return event.PathAttribution()
+
+        idx_gpu = ga.to_gpu(idx_arr)
+        out_bounce = ga.empty(shape=m, dtype=np.uint32)
+        out_stray_count = ga.empty(shape=m, dtype=np.uint32)
+        out_stray_solid = ga.empty(shape=m, dtype=np.int32)
+        out_stray_flags = ga.empty(shape=m, dtype=np.uint32)
+        out_stray_pos = ga.empty(shape=m, dtype=ga.vec.float3)
+        out_hash = ga.empty(shape=m, dtype=np.uint64)
+
+        for first_idx, count_round, blocks in chunk_iterator(m, nthreads_per_block, max_blocks):
+            self.gpu_funcs.gather_attribution(
+                np.int32(first_idx), np.int32(count_round),
+                idx_gpu,
+                attr['bounce_count'], attr['stray_count'], attr['stray_solid'],
+                attr['stray_flags'], attr['stray_pos'], attr['path_hash'],
+                out_bounce, out_stray_count, out_stray_solid,
+                out_stray_flags, out_stray_pos, out_hash,
+                block=(nthreads_per_block, 1, 1), grid=(blocks, 1))
+
+        return event.PathAttribution(
+            bounce_count=out_bounce.get(),
+            stray_count=out_stray_count.get(),
+            stray_solid=out_stray_solid.get(),
+            stray_flags=out_stray_flags.get(),
+            stray_pos=out_stray_pos.get().view(np.float32).reshape((m, 3)),
+            path_hash=out_hash.get(),
+        )
 
     @profile_if_possible
     def copy_queue(self, queue_gpu, nphotons, nthreads_per_block=64, max_blocks=1024,

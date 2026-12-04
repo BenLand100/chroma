@@ -310,4 +310,242 @@ def point_cone(nphotons, origin=(0.0, 0.0, 0.0), axis=(0.0, 0.0, 1.0),
     return out
 
 
+def _prepare_spectrum(spectrum):
+    """Convert an optional ``(wavelengths_nm, weights)`` spectrum into GPU CDF arrays.
+
+    Returns ``(n_spec, spec_wl_gpu_or_null, spec_cdf_gpu_or_null, keepalive_refs)``.
+    """
+    if spectrum is None:
+        null = np.uint64(0)
+        return np.int32(0), null, null, ()
+
+    wls, weights = spectrum
+    wls = np.asarray(wls, dtype=np.float64).reshape(-1)
+    weights = np.asarray(weights, dtype=np.float64).reshape(-1)
+    if len(wls) == 0 or len(wls) != len(weights):
+        raise ValueError('spectrum must be a pair of equal-length non-empty 1D arrays')
+    if np.any(weights < 0.0) or not np.all(np.isfinite(weights)) or not np.all(np.isfinite(wls)):
+        raise ValueError('spectrum wavelengths and weights must be finite with weights >= 0')
+
+    order = np.argsort(wls)
+    wls = wls[order]
+    weights = weights[order]
+
+    if len(wls) == 1:
+        cdf = np.array([1.0], dtype=np.float32)
+    else:
+        # Trapezoidal CDF for continuous spectra; fallback to discrete cumulative sum
+        # if all widths are zero or integral is zero.
+        dw = np.diff(wls)
+        seg = 0.5 * (weights[:-1] + weights[1:]) * dw
+        total = float(np.sum(seg))
+        if total > 0.0:
+            cdf = np.empty(len(wls), dtype=np.float64)
+            cdf[0] = 0.0
+            cdf[1:] = np.cumsum(seg) / total
+            cdf[-1] = 1.0
+        else:
+            wsum = float(np.sum(weights))
+            if wsum <= 0.0:
+                raise ValueError('spectrum total weight must be > 0')
+            cdf = np.cumsum(weights) / wsum
+            cdf[-1] = 1.0
+        cdf = cdf.astype(np.float32)
+
+    spec_wl_gpu = ga.to_gpu(np.ascontiguousarray(wls, dtype=np.float32))
+    spec_cdf_gpu = ga.to_gpu(np.ascontiguousarray(cdf, dtype=np.float32))
+    return np.int32(len(wls)), spec_wl_gpu, spec_cdf_gpu, (spec_wl_gpu, spec_cdf_gpu)
+
+
+def collimated_star_field(nphotons, origin, axis, radius,
+                          directions=None, field_angles=None,
+                          fluxes=None, star_wavelengths=None,
+                          inner_radius=0.0, wavelength=550.0, spectrum=None,
+                          t0=0.0, seed=None, offset=0,
+                          nthreads_per_block=256, max_blocks=1024,
+                          stream=None):
+    """Generate ``nphotons`` from a field of K collimated stars illuminating a
+    circular/annular entrance aperture centered at ``origin`` perpendicular to
+    ``axis``.
+
+    Specify star directions via either:
+      - ``directions``: array of shape ``(K, 3)`` (unit vectors), OR
+      - ``field_angles``: array of shape ``(K, 2)`` of ``(theta_x, theta_y)``
+        in radians relative to ``axis`` (small-angle tangent projection:
+        ``dir = normalize(axis + tan(theta_x)*u + tan(theta_y)*v)``).
+
+    Args:
+        nphotons: int
+            Total number of photons across all stars.
+        origin: 3-vector
+            Entrance aperture center (mm).
+        axis: 3-vector
+            Inward optical axis normal to the entrance aperture.
+        radius: float
+            Outer aperture radius (mm).
+        directions: array-like of shape ``(K, 3)``, optional
+            Star propagation directions.
+        field_angles: array-like of shape ``(K, 2)``, optional
+            Star field angles ``(theta_x, theta_y)`` in radians.
+        fluxes: array-like of shape ``(K,)``, optional
+            Relative photon flux per star (defaults to uniform).
+        star_wavelengths: array-like of shape ``(K,)``, optional
+            Per-star monochromatic wavelength (nm). Overrides ``wavelength``
+            and ``spectrum``.
+        inner_radius: float, optional
+            Inner annular obscuration radius (mm).
+        wavelength: float or ``(wl_min, wl_max)``, optional
+            Shared wavelength or uniform range (nm) when ``spectrum`` and
+            ``star_wavelengths`` are not given.
+        spectrum: tuple ``(wavelengths_nm, weights)``, optional
+            Tabulated polychromatic SED sampled for all stars.
+    """
+    nphotons = int(nphotons)
+    if nphotons < 0:
+        raise ValueError('nphotons must be >= 0')
+    if radius < 0.0 or inner_radius < 0.0 or inner_radius > radius:
+        raise ValueError('require 0 <= inner_radius <= radius')
+    if (directions is None) == (field_angles is None):
+        raise ValueError('specify exactly one of directions or field_angles')
+
+    axis_unit = _normalize_vec3(axis, 'axis')
+    if directions is not None:
+        dirs = np.asarray(directions, dtype=np.float64)
+        if dirs.ndim == 1:
+            dirs = dirs.reshape(1, 3)
+        if dirs.ndim != 2 or dirs.shape[1] != 3 or len(dirs) == 0:
+            raise ValueError('directions must have shape (K, 3) with K >= 1')
+        norms = np.linalg.norm(dirs, axis=1, keepdims=True)
+        if np.any(norms <= 0.0) or not np.all(np.isfinite(norms)):
+            raise ValueError('all star directions must be non-zero finite vectors')
+        dirs_unit = (dirs / norms).astype(np.float32)
+    else:
+        ang = np.asarray(field_angles, dtype=np.float64)
+        if ang.ndim == 1:
+            ang = ang.reshape(1, 2)
+        if ang.ndim != 2 or ang.shape[1] != 2 or len(ang) == 0:
+            raise ValueError('field_angles must have shape (K, 2) with K >= 1')
+        ax64 = axis_unit.astype(np.float64)
+        ref = np.array([0.0, 0.0, 1.0]) if abs(ax64[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        u = np.cross(ref, ax64)
+        u /= np.linalg.norm(u)
+        v = np.cross(ax64, u)
+        tx = np.tan(ang[:, 0])[:, None]
+        ty = np.tan(ang[:, 1])[:, None]
+        dirs = ax64[None, :] + tx * u[None, :] + ty * v[None, :]
+        dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+        dirs_unit = dirs.astype(np.float32)
+
+    n_stars = len(dirs_unit)
+    if fluxes is None:
+        star_cdf = (np.arange(1, n_stars + 1, dtype=np.float64) / n_stars).astype(np.float32)
+    else:
+        fl = np.asarray(fluxes, dtype=np.float64).reshape(-1)
+        if len(fl) != n_stars or np.any(fl < 0.0) or np.sum(fl) <= 0.0:
+            raise ValueError('fluxes must have length K, all >= 0, with positive sum')
+        star_cdf = (np.cumsum(fl) / np.sum(fl)).astype(np.float32)
+    star_cdf[-1] = 1.0
+
+    out = _make_empty_gpu_photons(nphotons)
+    if nphotons == 0:
+        return out
+
+    star_dirs_gpu = ga.to_gpu(to_float3(dirs_unit))
+    star_cdf_gpu = ga.to_gpu(np.ascontiguousarray(star_cdf, dtype=np.float32))
+    if star_wavelengths is not None:
+        swl = np.asarray(star_wavelengths, dtype=np.float32).reshape(-1)
+        if len(swl) != n_stars:
+            raise ValueError('star_wavelengths must have length K')
+        star_wls_gpu = ga.to_gpu(np.ascontiguousarray(swl, dtype=np.float32))
+        has_star_wls = np.int32(1)
+    else:
+        star_wls_gpu = np.uint64(0)
+        has_star_wls = np.int32(0)
+
+    wl_min, wl_max = _parse_wavelength(wavelength)
+    n_spec, spec_wl_gpu, spec_cdf_gpu, _spec_refs = _prepare_spectrum(spectrum)
+    rng_seed = _resolve_seed(seed)
+    origin_f3 = _make_float3_scalar(origin)
+    axis_f3 = _make_float3_scalar(axis_unit)
+    funcs = _get_source_funcs()
+
+    for first, count, blocks in chunk_iterator(nphotons, nthreads_per_block, max_blocks):
+        funcs.gen_collimated_star_field(
+            np.int32(first), np.int32(count),
+            origin_f3, axis_f3,
+            np.float32(inner_radius), np.float32(radius),
+            np.int32(n_stars),
+            star_dirs_gpu, star_cdf_gpu, star_wls_gpu, has_star_wls,
+            wl_min, wl_max,
+            n_spec, spec_wl_gpu, spec_cdf_gpu,
+            np.float32(t0),
+            np.uint64(rng_seed), np.uint64(offset),
+            out.pos, out.dir, out.pol, out.wavelengths, out.t,
+            out.last_hit_triangles, out.flags, out.weights, out.evidx,
+            block=(nthreads_per_block, 1, 1), grid=(blocks, 1),
+            stream=stream)
+    return out
+
+
+def flat_field_aperture(nphotons, origin, axis, radius,
+                        half_angle=np.deg2rad(2.0), min_half_angle=0.0,
+                        inner_radius=0.0, lambertian=True,
+                        wavelength=550.0, spectrum=None,
+                        t0=0.0, seed=None, offset=0,
+                        nthreads_per_block=256, max_blocks=1024,
+                        stream=None):
+    """Generate ``nphotons`` uniformly over a circular/annular entrance
+    aperture with directions distributed within ``[min_half_angle, half_angle]``
+    around ``axis`` (Lambertian cosine-weighted by default, or uniform in solid
+    angle when ``lambertian=False``).
+
+    Useful for both nominal flat-field illumination (small ``half_angle``
+    covering the FOV) and out-of-field stray-light stress tests
+    (``min_half_angle > 0``).
+    """
+    nphotons = int(nphotons)
+    if nphotons < 0:
+        raise ValueError('nphotons must be >= 0')
+    if radius < 0.0 or inner_radius < 0.0 or inner_radius > radius:
+        raise ValueError('require 0 <= inner_radius <= radius')
+    half_angle = float(half_angle)
+    min_half_angle = float(min_half_angle)
+    max_allowed = 0.5 * np.pi if lambertian else np.pi
+    if min_half_angle < 0.0 or half_angle < min_half_angle or half_angle > max_allowed:
+        raise ValueError('require 0 <= min_half_angle <= half_angle <= %g' % max_allowed)
+
+    axis_unit = _normalize_vec3(axis, 'axis')
+    out = _make_empty_gpu_photons(nphotons)
+    if nphotons == 0:
+        return out
+
+    wl_min, wl_max = _parse_wavelength(wavelength)
+    n_spec, spec_wl_gpu, spec_cdf_gpu, _spec_refs = _prepare_spectrum(spectrum)
+    rng_seed = _resolve_seed(seed)
+    origin_f3 = _make_float3_scalar(origin)
+    axis_f3 = _make_float3_scalar(axis_unit)
+    sin2_min = np.float32(np.sin(min_half_angle) ** 2)
+    sin2_max = np.float32(np.sin(half_angle) ** 2)
+    cos_max = np.float32(np.cos(half_angle))
+    cos_min = np.float32(np.cos(min_half_angle))
+    funcs = _get_source_funcs()
+
+    for first, count, blocks in chunk_iterator(nphotons, nthreads_per_block, max_blocks):
+        funcs.gen_flat_field_aperture(
+            np.int32(first), np.int32(count),
+            origin_f3, axis_f3,
+            np.float32(inner_radius), np.float32(radius),
+            sin2_min, sin2_max, cos_max, cos_min,
+            np.int32(1 if lambertian else 0),
+            wl_min, wl_max,
+            n_spec, spec_wl_gpu, spec_cdf_gpu,
+            np.float32(t0),
+            np.uint64(rng_seed), np.uint64(offset),
+            out.pos, out.dir, out.pol, out.wavelengths, out.t,
+            out.last_hit_triangles, out.flags, out.weights, out.evidx,
+            block=(nthreads_per_block, 1, 1), grid=(blocks, 1),
+            stream=stream)
+    return out
+
+
 cone_source = point_cone
