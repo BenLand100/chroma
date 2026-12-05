@@ -1,3 +1,7 @@
+__version__ = '0.7'
+
+from chroma.log import logger
+
 try:
     from chroma.camera import Camera, EventViewer, view
 except ImportError:
@@ -10,7 +14,7 @@ try:
     from chroma import gpu
     from chroma.sim import Simulation
 except ImportError:
-    print("WARNING: GPU context init failed. Chroma cannot perform simulations!")
+    logger.warning("GPU context init failed. Chroma cannot perform simulations!")
 from chroma import itertoolset
 #from chroma import likelihood
 #from chroma.likelihood import Likelihood

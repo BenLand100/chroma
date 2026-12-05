@@ -233,6 +233,7 @@ struct AttributionState
 {
     unsigned int bounce_count;
     unsigned int stray_count;
+    int first_stray_solid;
     int stray_solid;
     unsigned int stray_flags;
     float3 stray_pos;
@@ -305,6 +306,8 @@ propagate_one_step(Photon &p, State &s,
 
 	    if (solid_nominal_masks != NULL && sid != 0xFFFFFFFFu) {
 		if ((eff & solid_nominal_masks[sid]) == 0u) {
+		    if (attr.stray_count == 0u)
+			attr.first_stray_solid = (int)sid;
 		    attr.stray_count += 1u;
 		    attr.stray_solid = (int)sid;
 		    attr.stray_flags = eff;
@@ -338,12 +341,14 @@ gather_attribution(int first_idx, int nthreads,
 		   const int * __restrict__ indices,
 		   const unsigned int * __restrict__ in_bounce_count,
 		   const unsigned int * __restrict__ in_stray_count,
+		   const int * __restrict__ in_first_stray_solid,
 		   const int * __restrict__ in_stray_solid,
 		   const unsigned int * __restrict__ in_stray_flags,
 		   const float3 * __restrict__ in_stray_pos,
 		   const unsigned long long * __restrict__ in_path_hash,
 		   unsigned int * __restrict__ out_bounce_count,
 		   unsigned int * __restrict__ out_stray_count,
+		   int * __restrict__ out_first_stray_solid,
 		   int * __restrict__ out_stray_solid,
 		   unsigned int * __restrict__ out_stray_flags,
 		   float3 * __restrict__ out_stray_pos,
@@ -356,6 +361,7 @@ gather_attribution(int first_idx, int nthreads,
     int src = indices[dst];
     out_bounce_count[dst] = in_bounce_count[src];
     out_stray_count[dst] = in_stray_count[src];
+    out_first_stray_solid[dst] = in_first_stray_solid[src];
     out_stray_solid[dst] = in_stray_solid[src];
     out_stray_flags[dst] = in_stray_flags[src];
     out_stray_pos[dst] = in_stray_pos[src];
@@ -380,6 +386,7 @@ propagate(int first_photon, int nthreads, unsigned int * __restrict__ input_queu
 	  const unsigned int * __restrict__ solid_nominal_masks,
 	  unsigned int * __restrict__ attr_bounce_count,
 	  unsigned int * __restrict__ attr_stray_count,
+	  int * __restrict__ attr_first_stray_solid,
 	  int * __restrict__ attr_stray_solid,
 	  unsigned int * __restrict__ attr_stray_flags,
 	  float3 * __restrict__ attr_stray_pos,
@@ -425,6 +432,7 @@ propagate(int first_photon, int nthreads, unsigned int * __restrict__ input_queu
     if (record_attr) {
 	attr.bounce_count = attr_bounce_count[photon_id];
 	attr.stray_count = attr_stray_count[photon_id];
+	attr.first_stray_solid = attr_first_stray_solid[photon_id];
 	attr.stray_solid = attr_stray_solid[photon_id];
 	attr.stray_flags = attr_stray_flags[photon_id];
 	attr.stray_pos = attr_stray_pos[photon_id];
@@ -462,6 +470,7 @@ propagate(int first_photon, int nthreads, unsigned int * __restrict__ input_queu
     if (record_attr) {
 	attr_bounce_count[photon_id] = attr.bounce_count;
 	attr_stray_count[photon_id] = attr.stray_count;
+	attr_first_stray_solid[photon_id] = attr.first_stray_solid;
 	attr_stray_solid[photon_id] = attr.stray_solid;
 	attr_stray_flags[photon_id] = attr.stray_flags;
 	attr_stray_pos[photon_id] = attr.stray_pos;
@@ -492,6 +501,7 @@ propagate_persistent(int nphotons, int true_nphotons, int ncopies,
 		     const unsigned int * __restrict__ solid_nominal_masks,
 		     unsigned int * __restrict__ attr_bounce_count,
 		     unsigned int * __restrict__ attr_stray_count,
+		     int * __restrict__ attr_first_stray_solid,
 		     int * __restrict__ attr_stray_solid,
 		     unsigned int * __restrict__ attr_stray_flags,
 		     float3 * __restrict__ attr_stray_pos,
@@ -580,6 +590,7 @@ propagate_persistent(int nphotons, int true_nphotons, int ncopies,
 			if (record_attr) {
 			    attr.bounce_count = attr_bounce_count[photon_id];
 			    attr.stray_count = attr_stray_count[photon_id];
+			    attr.first_stray_solid = attr_first_stray_solid[photon_id];
 			    attr.stray_solid = attr_stray_solid[photon_id];
 			    attr.stray_flags = attr_stray_flags[photon_id];
 			    attr.stray_pos = attr_stray_pos[photon_id];
@@ -619,6 +630,7 @@ propagate_persistent(int nphotons, int true_nphotons, int ncopies,
 		if (record_attr) {
 		    attr_bounce_count[photon_id] = attr.bounce_count;
 		    attr_stray_count[photon_id] = attr.stray_count;
+		    attr_first_stray_solid[photon_id] = attr.first_stray_solid;
 		    attr_stray_solid[photon_id] = attr.stray_solid;
 		    attr_stray_flags[photon_id] = attr.stray_flags;
 		    attr_stray_pos[photon_id] = attr.stray_pos;

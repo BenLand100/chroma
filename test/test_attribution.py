@@ -164,6 +164,54 @@ class TestAttributionAndReplay(unittest.TestCase):
                 self.assertEqual(trk.t[-1], hits.t[idx])
                 self.assertEqual(int(trk.flags[-1]), int(hits.flags[idx]))
 
+    def test_first_and_last_stray_solid_ghost_pair(self):
+        """Verify first_stray_solid and stray_solid distinguish sensor->glass vs glass->glass ghosts."""
+        vac = _lossless_mat('vac', 1.0)
+        glass = _lossless_mat('glass', 1.7)
+
+        det_surf = Surface('det_refl')
+        det_surf.set('detect', 0.5)
+        det_surf.set('reflect_specular', 0.5)
+
+        det = Detector(vac)
+        glass_id = det.add_solid(Solid(box(40.0, 40.0, 6.0), glass, vac), displacement=[0.0, 0.0, 10.0])
+        det.add_pmt(Solid(_plane_mesh(20.0, 20.0, 25.0), vac, vac, surface=det_surf))
+        det_id = len(det.solids) - 1
+        geo = create_geometry_from_obj(det, update_bvh_cache=False)
+
+        n_solids = max(glass_id, det_id) + 1
+        nominal_masks = np.zeros(n_solids, dtype=np.uint32)
+        nominal_masks[glass_id] = SURFACE_TRANSMIT
+        nominal_masks[det_id] = SURFACE_DETECT
+
+        n = 20000
+        pos = np.tile(np.array([0.0, 0.0, 0.0], dtype=np.float32), (n, 1))
+        dirs = np.tile(np.array([0.0, 0.0, 1.0], dtype=np.float32), (n, 1))
+        pols = np.tile(np.array([1.0, 0.0, 0.0], dtype=np.float32), (n, 1))
+        wls = np.full(n, 550.0, dtype=np.float32)
+
+        with Simulation(geo, seed=999) as sim:
+            ev = next(sim.simulate(
+                [Photons(pos, dirs, pols, wls)],
+                keep_flat_hits=True,
+                record_attribution=True,
+                solid_nominal_masks=nominal_masks,
+            ))
+            attr = ev.flat_hits_attribution
+            # Direct hits have -1 for both first and last stray solid
+            direct = attr.stray_count == 0
+            self.assertGreater(np.count_nonzero(direct), 5000)
+            self.assertTrue(np.all(attr.first_stray_solid[direct] == -1))
+            self.assertTrue(np.all(attr.stray_solid[direct] == -1))
+
+            # Sensor-to-glass ghosts: first_stray_solid == det_id, stray_solid == glass_id
+            sensor_glass = (attr.first_stray_solid == det_id) & (attr.stray_solid == glass_id)
+            self.assertGreater(np.count_nonzero(sensor_glass), 100)
+
+            # Intra-glass ghosts: first_stray_solid == glass_id, stray_solid == glass_id
+            glass_glass = (attr.first_stray_solid == glass_id) & (attr.stray_solid == glass_id)
+            self.assertGreater(np.count_nonzero(glass_glass), 20)
+
 
 if __name__ == '__main__':
     unittest.main()

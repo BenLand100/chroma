@@ -6,6 +6,7 @@ import pycuda.driver as cuda
 
 from chroma.tools import profile_if_possible
 from chroma import event
+from chroma.log import logger
 from chroma.gpu.tools import get_cu_module, cuda_options, GPUFuncs, \
     chunk_iterator, to_float3, get_rng_seed, is_cuda_array, as_gpuarray
 
@@ -676,11 +677,13 @@ class GPUPhotons(object):
                 attr = {
                     'bounce_count': ga.zeros(shape=nphotons, dtype=np.uint32),
                     'stray_count': ga.zeros(shape=nphotons, dtype=np.uint32),
+                    'first_stray_solid': ga.empty(shape=nphotons, dtype=np.int32),
                     'stray_solid': ga.empty(shape=nphotons, dtype=np.int32),
                     'stray_flags': ga.zeros(shape=nphotons, dtype=np.uint32),
                     'stray_pos': ga.zeros(shape=nphotons, dtype=ga.vec.float3),
                     'path_hash': ga.empty(shape=nphotons, dtype=np.uint64),
                 }
+                _memset_d32(attr['first_stray_solid'], _INT32_NEG_ONE_BITS, nphotons, stream=stream)
                 _memset_d32(attr['stray_solid'], _INT32_NEG_ONE_BITS, nphotons, stream=stream)
                 fnv_basis = np.full(nphotons, np.uint64(14695981039346656037), dtype=np.uint64)
                 if stream is not None:
@@ -700,13 +703,14 @@ class GPUPhotons(object):
                 solid_masks_arg = np.uint64(0)
             attr_args = (
                 solid_ids_arg, solid_masks_arg,
-                attr['bounce_count'], attr['stray_count'], attr['stray_solid'],
+                attr['bounce_count'], attr['stray_count'],
+                attr['first_stray_solid'], attr['stray_solid'],
                 attr['stray_flags'], attr['stray_pos'], attr['path_hash'],
             )
         else:
             solid_masks_gpu = None
             null_ptr = np.uint64(0)
-            attr_args = (null_ptr, null_ptr, null_ptr, null_ptr, null_ptr, null_ptr, null_ptr, null_ptr)
+            attr_args = (null_ptr, null_ptr, null_ptr, null_ptr, null_ptr, null_ptr, null_ptr, null_ptr, null_ptr)
 
         if rng_photon_ids is not None:
             if isinstance(rng_photon_ids, ga.GPUArray):
@@ -766,7 +770,7 @@ class GPUPhotons(object):
                 if stream is not None:
                     stream.synchronize()
                 if counters_gpu[1:2].get()[0]:
-                    print("WARNING: ABORTED PHOTONS", file=sys.stderr)
+                    logger.warning("Aborted photons detected (NAN_ABORT flag set)")
             return
 
         step = 0
@@ -832,7 +836,7 @@ class GPUPhotons(object):
             self._steps_propagated += step
 
         if ga.max(self.flags).get() & (1 << 31):
-            print("WARNING: ABORTED PHOTONS", file=sys.stderr)
+            logger.warning("Aborted photons detected (NAN_ABORT flag set)")
         
         if track:
             return step_photon_ids,step_photons
@@ -851,6 +855,7 @@ class GPUPhotons(object):
             return event.PathAttribution(
                 bounce_count=attr['bounce_count'].get(),
                 stray_count=attr['stray_count'].get(),
+                first_stray_solid=attr['first_stray_solid'].get(),
                 stray_solid=attr['stray_solid'].get(),
                 stray_flags=attr['stray_flags'].get(),
                 stray_pos=pos,
@@ -865,6 +870,7 @@ class GPUPhotons(object):
         idx_gpu = ga.to_gpu(idx_arr)
         out_bounce = ga.empty(shape=m, dtype=np.uint32)
         out_stray_count = ga.empty(shape=m, dtype=np.uint32)
+        out_first_stray_solid = ga.empty(shape=m, dtype=np.int32)
         out_stray_solid = ga.empty(shape=m, dtype=np.int32)
         out_stray_flags = ga.empty(shape=m, dtype=np.uint32)
         out_stray_pos = ga.empty(shape=m, dtype=ga.vec.float3)
@@ -874,15 +880,18 @@ class GPUPhotons(object):
             self.gpu_funcs.gather_attribution(
                 np.int32(first_idx), np.int32(count_round),
                 idx_gpu,
-                attr['bounce_count'], attr['stray_count'], attr['stray_solid'],
+                attr['bounce_count'], attr['stray_count'],
+                attr['first_stray_solid'], attr['stray_solid'],
                 attr['stray_flags'], attr['stray_pos'], attr['path_hash'],
-                out_bounce, out_stray_count, out_stray_solid,
+                out_bounce, out_stray_count,
+                out_first_stray_solid, out_stray_solid,
                 out_stray_flags, out_stray_pos, out_hash,
                 block=(nthreads_per_block, 1, 1), grid=(blocks, 1))
 
         return event.PathAttribution(
             bounce_count=out_bounce.get(),
             stray_count=out_stray_count.get(),
+            first_stray_solid=out_first_stray_solid.get(),
             stray_solid=out_stray_solid.get(),
             stray_flags=out_stray_flags.get(),
             stray_pos=out_stray_pos.get().view(np.float32).reshape((m, 3)),

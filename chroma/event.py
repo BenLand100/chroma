@@ -283,11 +283,13 @@ class Channels(object):
 class PathAttribution(object):
     """Per-photon path summary and stray-light / ghost attribution."""
     def __init__(self, bounce_count=None, stray_count=None, stray_solid=None,
-                 stray_flags=None, stray_pos=None, path_hash=None):
+                 stray_flags=None, stray_pos=None, path_hash=None,
+                 first_stray_solid=None):
         if bounce_count is None:
             n = 0
             self.bounce_count = np.empty(0, dtype=np.uint32)
             self.stray_count = np.empty(0, dtype=np.uint32)
+            self.first_stray_solid = np.empty(0, dtype=np.int32)
             self.stray_solid = np.empty(0, dtype=np.int32)
             self.stray_flags = np.empty(0, dtype=np.uint32)
             self.stray_pos = np.empty((0, 3), dtype=np.float32)
@@ -297,6 +299,7 @@ class PathAttribution(object):
             n = len(self.bounce_count)
             self.stray_count = np.zeros(n, dtype=np.uint32) if stray_count is None else np.asarray(stray_count, dtype=np.uint32)
             self.stray_solid = np.full(n, -1, dtype=np.int32) if stray_solid is None else np.asarray(stray_solid, dtype=np.int32)
+            self.first_stray_solid = self.stray_solid.copy() if first_stray_solid is None else np.asarray(first_stray_solid, dtype=np.int32)
             self.stray_flags = np.zeros(n, dtype=np.uint32) if stray_flags is None else np.asarray(stray_flags, dtype=np.uint32)
             self.stray_pos = np.zeros((n, 3), dtype=np.float32) if stray_pos is None else np.asarray(stray_pos, dtype=np.float32)
             self.path_hash = np.zeros(n, dtype=np.uint64) if path_hash is None else np.asarray(path_hash, dtype=np.uint64)
@@ -316,6 +319,7 @@ class PathAttribution(object):
         return PathAttribution(
             bounce_count=self.bounce_count[key],
             stray_count=self.stray_count[key],
+            first_stray_solid=self.first_stray_solid[key],
             stray_solid=self.stray_solid[key],
             stray_flags=self.stray_flags[key],
             stray_pos=self.stray_pos[key],

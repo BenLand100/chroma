@@ -7,6 +7,7 @@ from chroma.gpu.tools import get_cu_module, cuda_options, \
     chunk_iterator, to_uint3, to_float3, GPUFuncs, mapped_empty, Mapped
 
 from chroma.bvh.bvh import WorldCoords, node_areas, NCHILD_MASK, CHILD_BITS
+from chroma.log import logger
 
 def round_up_to_multiple(x, multiple):
     remainder = x % multiple
@@ -192,7 +193,7 @@ def merge_nodes(nodes, degree, max_ratio=None):
                 #print i, 'Children: %e, Parent: %e' % (child_area, parent_area)
 
         extra_slots = round_up_to_multiple((degree - 1) * np.count_nonzero(excessive_area), 1)
-        print('Extra slots:', extra_slots)
+        logger.debug('Extra slots: %d', extra_slots)
         new_parent_nodes = np.zeros(shape=len(parent_nodes) + extra_slots,
                                     dtype=parent_nodes.dtype)
         new_parent_nodes[:len(parent_nodes)] = parent_nodes
@@ -227,8 +228,8 @@ def merge_nodes(nodes, degree, max_ratio=None):
 
 
             #print 'intermediate: %e' % node_areas(new_parent_nodes).max()
-        print('old: %e' % node_areas(parent_nodes).max())
-        print('new: %e' % node_areas(new_parent_nodes).max())
+        logger.debug('old: %e', node_areas(parent_nodes).max())
+        logger.debug('new: %e', node_areas(new_parent_nodes).max())
         if len(new_parent_nodes) < len(nodes):
             # Only adopt new set of parent nodes if it actually reduces the
             # total number of nodes at this level by 1.
@@ -302,8 +303,8 @@ def optimize_layer(orig_nodes):
                 
             areas_host = areas.get()
             #print nodes.get(), areas_host.astype(float)
-            print('Area of parent layer so far (%d): %1.12e' % (i*2, areas_host.astype(float).sum()))
-            print('Skips: %d, Swaps: %d' % (skips, swaps))
+            logger.debug('Area of parent layer so far (%d): %1.12e', i*2, areas_host.astype(float).sum())
+            logger.debug('Skips: %d, Swaps: %d', skips, swaps)
 
         test_index = i * 2
 
@@ -363,7 +364,7 @@ def optimize_layer(orig_nodes):
         
     areas_host = areas.get()
 
-    print('Final area of parent layer: %1.12e' % areas_host.sum())
-    print('Skips: %d, Swaps: %d' % (skips, swaps))
+    logger.debug('Final area of parent layer: %1.12e', areas_host.sum())
+    logger.debug('Skips: %d, Swaps: %d', skips, swaps)
 
     return nodes.get()

@@ -8,6 +8,7 @@ from chroma import generator
 from chroma import gpu
 from chroma import event
 from chroma import itertoolset
+from chroma.log import logger
 from chroma.tools import profile_if_possible
 
 import pycuda.driver as cuda
@@ -148,7 +149,7 @@ class Simulation(object):
             copy_triangles=False, copy_weights=use_weights)
         t_copy_end = timer()
         if verbose:
-            print('GPU copy took %0.2f s' % (t_copy_end-t_copy_start))
+            logger.info('GPU copy took %0.2f s', t_copy_end - t_copy_start)
         
         batch_photon_id_offset = self._photon_id_offset
         want_attr = bool(record_attribution or solid_nominal_masks is not None)
@@ -166,11 +167,11 @@ class Simulation(object):
             
         t_prop_end = timer()
         if verbose:
-            print('GPU propagate took %0.2f s' % (t_prop_end-t_prop_start))
+            logger.info('GPU propagate took %0.2f s', t_prop_end - t_prop_start)
                               
         t_end = timer()
         if verbose:
-            print('Batch took %0.2f s' % (t_end-t_start))
+            logger.info('Batch took %0.2f s', t_end - t_start)
 
         if keep_photons_end:
             batch_photons_end = gpu_photons.get()
@@ -378,7 +379,7 @@ class Simulation(object):
         copy_done.synchronize()
 
         if check_abort and self._abort_pinned[0]:
-            print("WARNING: ABORTED PHOTONS", file=sys.stderr)
+            logger.warning("Aborted photons detected (NAN_ABORT flag set)")
 
         batch_photons_end = None
         if keep_photons_end:
