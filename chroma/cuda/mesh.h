@@ -47,14 +47,25 @@ test_mesh_triangle(const float3 &origin, const float3 &direction, Geometry *g,
 
     float distance;
     Triangle t = get_triangle(g, tri_id);
-    bool allow_coplanar = (last_hit_triangle != -1 &&
-			   g->material_codes[tri_id] != last_code);
+    unsigned int cand_code = g->material_codes[tri_id];
+    bool same_code = (last_hit_triangle != -1 && cand_code == last_code);
+    bool allow_coplanar = (last_hit_triangle != -1 && !same_code);
     float tri_min_t = allow_coplanar ? -coplanar_tol : CHROMA_EPSILON;
     if (intersect_triangle(origin, direction, t, distance, tri_min_t)) {
+	if (same_code && distance <= coplanar_tol) {
+	    // Reject curved-mesh seam double-hits where a ray leaving last_hit_triangle
+	    // into current_mat grazes an adjacent triangle on the same surface from the
+	    // wrong medium side (cand_mat1 != current_mat).
+	    float3 n_cand = cross(t.v1 - t.v0, t.v2 - t.v0);
+	    int cand_mat1 = (dot(direction, n_cand) > 0.0f)
+		? (int)((cand_code >> 24) & 0xFFu)
+		: (int)((cand_code >> 16) & 0xFFu);
+	    if (cand_mat1 != current_mat)
+		return;
+	}
 	if (allow_coplanar && distance <= coplanar_tol) {
 	    // Coplanar face check: for hits within plane_tol of the ray origin's
 	    // plane, accept only when photon is on the incident side of the face.
-	    unsigned int cand_code = g->material_codes[tri_id];
 	    float3 n_cand = cross(t.v1 - t.v0, t.v2 - t.v0);
 	    float n_len = norm(n_cand);
 	    bool near_plane = (n_len > 0.0f &&

@@ -2,7 +2,7 @@ import unittest
 import numpy as np
 
 from chroma.detector import Detector
-from chroma.event import REFLECT_SPECULAR
+from chroma.event import REFLECT_SPECULAR, SURFACE_DETECT
 from chroma.geometry import Material, Mesh, Solid, Surface
 from chroma.gpu.sources import collimated_beam
 from chroma.loader import create_geometry_from_obj
@@ -280,6 +280,42 @@ class TestSmoothNormals(unittest.TestCase):
         self.assertGreater(rms_flat, 0.3)
         self.assertLess(rms_smooth, 0.02)
         self.assertLess(rms_smooth, rms_flat / 20.0)
+
+    def test_curved_lens_no_seam_double_hits(self):
+        """High-statistics transmission through a steep curved lens has zero seam double-hits."""
+        vac = _make_lossless_material('vac', 1.0)
+        glass = _make_lossless_material('glass', 1.62)
+        det_surf = Surface('det')
+        det_surf.set('detect', 1.0)
+
+        det = Detector(vac)
+        lens_mesh = _make_plano_convex_lens(
+            radius=22.0, R_curv=45.0, center_thickness=9.0,
+            n_rad=24, n_phi=96, smooth=True,
+        )
+        det.add_solid(Solid(lens_mesh, glass, vac))
+        det.add_pmt(Solid(_make_detector_plane(60.0, -30.0), vac, vac, surface=det_surf))
+        geo = create_geometry_from_obj(det, update_bvh_cache=False)
+
+        with Simulation(geo, seed=777) as sim:
+            beam = collimated_beam(
+                100000,
+                origin=[0.0, 0.0, 25.0],
+                direction=[0.0, 0.0, -1.0],
+                radius=20.0,
+                wavelength=550.0,
+                seed=777,
+            )
+            ev = next(sim.simulate([beam], keep_photons_end=True, record_attribution=True))
+            end = ev.photons_end
+            attr = ev.photons_attribution
+            det_mask = (end.flags & SURFACE_DETECT) != 0
+            direct_no_reflect = det_mask & ((end.flags & REFLECT_SPECULAR) == 0)
+            self.assertGreater(np.count_nonzero(direct_no_reflect), 80000)
+            # Every direct transmitted photon must have exactly 3 boundary interactions
+            # (front entry + back exit + detector hit) with zero curved-seam double-hits.
+            bounces = attr.bounce_count[direct_no_reflect]
+            self.assertEqual(int(np.count_nonzero(bounces != 3)), 0)
 
 
 if __name__ == '__main__':
